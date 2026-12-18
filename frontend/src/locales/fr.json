@@ -780,6 +780,7 @@
     "subtitle": "Configurez-le une seule fois pour cette campagne. Ce que vous désactivez ici ne l'est que pour elle : vos autres campagnes continuent de vous notifier.",
     "loading": "Chargement de vos préférences…",
     "loadError": "Impossible de charger vos préférences de communication.",
+    "retry": "Réessayer",
     "saveError": "Impossible d'enregistrer cette préférence.",
     "reset": "Réinitialiser",
     "resetting": "Réinitialisation…",

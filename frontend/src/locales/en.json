@@ -780,6 +780,7 @@
     "subtitle": "Set this once for this campaign. Anything you switch off here is muted here only — your other campaigns keep notifying you as usual.",
     "loading": "Loading your preferences…",
     "loadError": "Could not load your communication preferences.",
+    "retry": "Retry",
     "saveError": "Could not save that preference.",
     "reset": "Reset to default",
     "resetting": "Resetting…",
