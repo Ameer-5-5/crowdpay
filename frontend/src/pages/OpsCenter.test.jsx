@@ -95,4 +95,47 @@ describe('OpsCenter Component', () => {
       expect(screen.getByText(/Eco Clean Ocean/i)).toBeInTheDocument();
     });
   });
+
+  it('keeps the last successful dashboard data visible when polling fails and clears stale status on recovery', async () => {
+    const user = userEvent.setup();
+    localStorage.setItem('cp_ops_api_key', 'test_ops_key');
+    let score = 95;
+    let failNextHealthRequest = false;
+
+    global.fetch = vi.fn().mockImplementation((url) => {
+      if (url.includes('/api/ops/health')) {
+        if (failNextHealthRequest) {
+          failNextHealthRequest = false;
+          return Promise.resolve({ ok: false, status: 503 });
+        }
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: () => Promise.resolve({ data: { system_health_score: score } }),
+        });
+      }
+      if (url.includes('/api/ops/incidents')) {
+        return Promise.resolve({ ok: true, json: () => Promise.resolve({ incidents: [] }) });
+      }
+      return Promise.resolve({ ok: true, json: () => Promise.resolve({ wallets: [] }) });
+    });
+
+    render(<OpsCenter />);
+
+    await waitFor(() => expect(screen.getByText('95')).toBeInTheDocument());
+
+    failNextHealthRequest = true;
+    await user.click(screen.getByRole('button', { name: /Refresh Telemetry/i }));
+
+    expect(await screen.findByRole('status')).toHaveTextContent(/last successful dashboard data/i);
+    expect(screen.getByText('95')).toBeInTheDocument();
+
+    score = 80;
+    await user.click(screen.getByRole('button', { name: /Refresh Telemetry/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText('80')).toBeInTheDocument();
+      expect(screen.queryByRole('status')).not.toBeInTheDocument();
+    });
+  });
 });
