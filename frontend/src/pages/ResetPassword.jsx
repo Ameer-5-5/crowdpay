@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link, useSearchParams, useNavigate } from 'react-router-dom';
 import { api } from '../services/api';
+import { PASSWORD_POLICY_ERROR_KEYS, validatePasswordPolicy } from '../utils/passwordPolicy';
 
 export default function ResetPassword() {
   const { t } = useTranslation();
@@ -15,22 +16,14 @@ export default function ResetPassword() {
   const [loading, setLoading] = useState(false);
   const [success, setSuccess] = useState(false);
 
-  function validatePassword(value) {
-    if (value.length < 8) return 'Password must be at least 8 characters long';
-    if (!/[a-z]/.test(value)) return 'Password must include a lowercase letter';
-    if (!/[A-Z]/.test(value)) return 'Password must include an uppercase letter';
-    if (!/[0-9]/.test(value)) return 'Password must include a number';
-    return '';
-  }
-
   async function handleSubmit(e) {
     e.preventDefault();
     if (password !== confirmPassword) {
-      return setError('Passwords do not match');
+      return setError(t('resetPassword.errors.mismatch'));
     }
-    const passwordError = validatePassword(password);
-    if (passwordError) {
-      return setError(passwordError);
+    const passwordErrorCode = validatePasswordPolicy(password);
+    if (passwordErrorCode) {
+      return setError(t(PASSWORD_POLICY_ERROR_KEYS[passwordErrorCode]));
     }
 
     setLoading(true);
@@ -49,7 +42,9 @@ export default function ResetPassword() {
   if (!token) {
     return (
       <main className="container" style={{ paddingTop: '4rem', maxWidth: '400px' }}>
-        <h1 style={{ fontSize: '1.6rem', fontWeight: 800, marginBottom: '1rem' }}>{t('resetPassword.invalidLink')}</h1>
+        <h1 style={{ fontSize: '1.6rem', fontWeight: 800, marginBottom: '1rem' }}>
+          {t('resetPassword.invalidLink')}
+        </h1>
         <p style={{ color: 'var(--color-text-hint)', marginBottom: '1.5rem' }}>
           {t('resetPassword.invalidLinkDescription')}
         </p>
@@ -88,7 +83,9 @@ export default function ResetPassword() {
           onSubmit={handleSubmit}
           style={{ display: 'flex', flexDirection: 'column', gap: '0.85rem' }}
         >
-          <label htmlFor="new-password" className="sr-only">{t('resetPassword.newPassword')}</label>
+          <label htmlFor="new-password" className="sr-only">
+            {t('resetPassword.newPassword')}
+          </label>
           <input
             id="new-password"
             type="password"
@@ -98,7 +95,9 @@ export default function ResetPassword() {
             required
             minLength={8}
           />
-          <label htmlFor="confirm-password" className="sr-only">{t('resetPassword.confirmPassword')}</label>
+          <label htmlFor="confirm-password" className="sr-only">
+            {t('resetPassword.confirmPassword')}
+          </label>
           <input
             id="confirm-password"
             type="password"

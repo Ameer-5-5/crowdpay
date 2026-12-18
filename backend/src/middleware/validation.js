@@ -6,10 +6,25 @@ const { isValidAmount, STROOP_DECIMALS } = require('../utils/stroops');
 
 const SUPPORTED_ASSETS = getSupportedAssetCodes();
 const VALID_CAMPAIGN_STATUSES = ['active', 'funded', 'closed', 'failed'];
-const VALID_ORDER_BY = ['newest', 'ending_soon', 'most_funded', 'most_backed', 'closest_to_goal', 'trending', 'relevance'];
+const VALID_ORDER_BY = [
+  'newest',
+  'ending_soon',
+  'most_funded',
+  'most_backed',
+  'closest_to_goal',
+  'trending',
+  'relevance',
+];
 const VALID_CATEGORIES = [
-  'technology', 'community', 'arts', 'education',
-  'environment', 'health', 'business', 'open_source', 'other',
+  'technology',
+  'community',
+  'arts',
+  'education',
+  'environment',
+  'health',
+  'business',
+  'open_source',
+  'other',
 ];
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -34,16 +49,9 @@ const passwordValidation = [
 ];
 
 const registerValidation = [
-  body('email')
-    .trim()
-    .toLowerCase()
-    .isEmail()
-    .withMessage('Invalid email format'),
+  body('email').trim().toLowerCase().isEmail().withMessage('Invalid email format'),
   ...passwordValidation,
-  body('name')
-    .customSanitizer(stripHtml)
-    .notEmpty()
-    .withMessage('Name is required'),
+  body('name').customSanitizer(stripHtml).notEmpty().withMessage('Name is required'),
   body('wallet_type')
     .optional()
     .isIn(['custodial', 'freighter'])
@@ -68,20 +76,12 @@ const registerValidation = [
 ];
 
 const loginValidation = [
-  body('email')
-    .trim()
-    .toLowerCase()
-    .isEmail()
-    .withMessage('Invalid email format'),
+  body('email').trim().toLowerCase().isEmail().withMessage('Invalid email format'),
   body('password').notEmpty().withMessage('Password is required'),
 ];
 
 const forgotPasswordValidation = [
-  body('email')
-    .trim()
-    .toLowerCase()
-    .isEmail()
-    .withMessage('Invalid email format'),
+  body('email').trim().toLowerCase().isEmail().withMessage('Invalid email format'),
 ];
 
 const resetPasswordValidation = [
@@ -89,7 +89,7 @@ const resetPasswordValidation = [
   ...passwordValidation,
 ];
 
-const validateDeadline = (value) => {
+const validateDeadline = value => {
   if (!value) return true;
   const deadline = new Date(value);
   const now = new Date();
@@ -123,8 +123,10 @@ const createCampaignValidation = [
     .isFloat({ gt: 0 })
     .withMessage('Target amount must be greater than zero')
     .bail()
-    .custom((value) => isValidAmount(value))
-    .withMessage(`Target amount must have at most ${STROOP_DECIMALS} decimal places and fit a Stellar amount`),
+    .custom(value => isValidAmount(value))
+    .withMessage(
+      `Target amount must have at most ${STROOP_DECIMALS} decimal places and fit a Stellar amount`
+    ),
   body('asset_type')
     .notEmpty()
     .withMessage('Asset type is required')
@@ -142,15 +144,30 @@ const createCampaignValidation = [
   body('min_contribution')
     .optional({ nullable: true, checkFalsy: true })
     .isFloat({ gt: 0 })
-    .withMessage('Minimum contribution must be greater than zero'),
+    .withMessage('Minimum contribution must be greater than zero')
+    .bail()
+    .custom(value => isValidAmount(value))
+    .withMessage(
+      `Minimum contribution must have at most ${STROOP_DECIMALS} decimal places and fit a Stellar amount`
+    ),
   body('max_contribution')
     .optional({ nullable: true, checkFalsy: true })
     .isFloat({ gt: 0 })
-    .withMessage('Maximum contribution must be greater than zero'),
+    .withMessage('Maximum contribution must be greater than zero')
+    .bail()
+    .custom(value => isValidAmount(value))
+    .withMessage(
+      `Maximum contribution must have at most ${STROOP_DECIMALS} decimal places and fit a Stellar amount`
+    ),
   body('max_per_user')
     .optional({ nullable: true, checkFalsy: true })
     .isFloat({ gt: 0 })
     .withMessage('Maximum per user must be greater than zero')
+    .bail()
+    .custom(value => isValidAmount(value))
+    .withMessage(
+      `Maximum per user must have at most ${STROOP_DECIMALS} decimal places and fit a Stellar amount`
+    )
     .custom((value, { req }) => {
       if (value === undefined || value === null || value === '') return true;
       const maxPerUser = parseFloat(value);
@@ -169,19 +186,18 @@ const createCampaignValidation = [
     .optional({ nullable: true })
     .isFloat({ min: 0, max: 100 })
     .withMessage('Milestone release_percentage must be between 0 and 100'),
-  body('milestones')
-    .custom((milestones) => {
-      if (!milestones || !Array.isArray(milestones)) return true;
-      if (milestones.length === 0) return true;
-      const total = milestones.reduce((sum, m) => {
-        const pct = parseFloat(m?.release_percentage);
-        return sum + (isNaN(pct) ? 0 : pct);
-      }, 0);
-      if (total > 100) {
-        throw new Error('Milestone percentages must not exceed 100%');
-      }
-      return true;
-    }),
+  body('milestones').custom(milestones => {
+    if (!milestones || !Array.isArray(milestones)) return true;
+    if (milestones.length === 0) return true;
+    const total = milestones.reduce((sum, m) => {
+      const pct = parseFloat(m?.release_percentage);
+      return sum + (isNaN(pct) ? 0 : pct);
+    }, 0);
+    if (total > 100) {
+      throw new Error('Milestone percentages must not exceed 100%');
+    }
+    return true;
+  }),
 ];
 
 const updateCampaignValidation = [
@@ -201,12 +217,14 @@ const updateCampaignValidation = [
     .isLength({ max: 1000 })
     .withMessage('Description must be at most 1000 characters'),
   body('target_amount')
-    .optional({ nullable: true, checkFalsy: true })
+    .optional({ nullable: true })
     .isFloat({ gt: 0 })
     .withMessage('Target amount must be greater than zero')
     .bail()
-    .custom((value) => isValidAmount(value))
-    .withMessage(`Target amount must have at most ${STROOP_DECIMALS} decimal places and fit a Stellar amount`),
+    .custom(value => isValidAmount(value))
+    .withMessage(
+      `Target amount must have at most ${STROOP_DECIMALS} decimal places and fit a Stellar amount`
+    ),
   body('deadline')
     .optional({ nullable: true, checkFalsy: true })
     .isISO8601()
@@ -218,17 +236,32 @@ const updateCampaignValidation = [
     .isLength({ max: 80 })
     .withMessage('Country must be at most 80 characters'),
   body('min_contribution')
-    .optional({ nullable: true, checkFalsy: true })
+    .optional({ nullable: true })
     .isFloat({ gt: 0 })
-    .withMessage('Minimum contribution must be greater than zero'),
+    .withMessage('Minimum contribution must be greater than zero')
+    .bail()
+    .custom(value => isValidAmount(value))
+    .withMessage(
+      `Minimum contribution must have at most ${STROOP_DECIMALS} decimal places and fit a Stellar amount`
+    ),
   body('max_contribution')
-    .optional({ nullable: true, checkFalsy: true })
+    .optional({ nullable: true })
     .isFloat({ gt: 0 })
-    .withMessage('Maximum contribution must be greater than zero'),
+    .withMessage('Maximum contribution must be greater than zero')
+    .bail()
+    .custom(value => isValidAmount(value))
+    .withMessage(
+      `Maximum contribution must have at most ${STROOP_DECIMALS} decimal places and fit a Stellar amount`
+    ),
   body('max_per_user')
-    .optional({ nullable: true, checkFalsy: true })
+    .optional({ nullable: true })
     .isFloat({ gt: 0 })
     .withMessage('Maximum per user must be greater than zero')
+    .bail()
+    .custom(value => isValidAmount(value))
+    .withMessage(
+      `Maximum per user must have at most ${STROOP_DECIMALS} decimal places and fit a Stellar amount`
+    )
     .custom((value, { req }) => {
       if (value === undefined || value === null || value === '') return true;
       const maxPerUser = parseFloat(value);
@@ -261,18 +294,13 @@ const thankYouValidation = [
 const CAMPAIGN_UPDATE_BODY_MAX_LENGTH = 5000;
 
 const createCampaignUpdateValidation = [
-  body('title')
-    .customSanitizer(stripHtml)
-    .notEmpty()
-    .withMessage('Title is required'),
+  body('title').customSanitizer(stripHtml).notEmpty().withMessage('Title is required'),
   body('body')
     .customSanitizer(stripHtml)
     .notEmpty()
     .withMessage('Body is required')
     .isLength({ max: CAMPAIGN_UPDATE_BODY_MAX_LENGTH })
-    .withMessage(
-      `Update body must be ${CAMPAIGN_UPDATE_BODY_MAX_LENGTH} characters or fewer`
-    ),
+    .withMessage(`Update body must be ${CAMPAIGN_UPDATE_BODY_MAX_LENGTH} characters or fewer`),
 ];
 
 const contributionQuoteValidation = [
@@ -290,14 +318,19 @@ const contributionQuoteValidation = [
     .notEmpty()
     .withMessage('dest_amount is required')
     .isFloat({ gt: 0 })
-    .withMessage('dest_amount must be greater than zero'),
+    .withMessage('dest_amount must be greater than zero')
+    .bail()
+    .custom(value => isValidAmount(value))
+    .withMessage(
+      `dest_amount must have at most ${STROOP_DECIMALS} decimal places and fit a Stellar amount`
+    ),
 ];
 
 const contributionValidation = [
   body('campaign_id')
     .notEmpty()
     .withMessage('campaign_id is required')
-    .custom((value) => {
+    .custom(value => {
       if (!isUuid(value)) throw new Error('campaign_id must be a valid UUID');
       return true;
     }),
@@ -307,8 +340,10 @@ const contributionValidation = [
     .isFloat({ gt: 0 })
     .withMessage('amount must be greater than zero')
     .bail()
-    .custom((value) => isValidAmount(value))
-    .withMessage(`amount must have at most ${STROOP_DECIMALS} decimal places and fit a Stellar amount`),
+    .custom(value => isValidAmount(value))
+    .withMessage(
+      `amount must have at most ${STROOP_DECIMALS} decimal places and fit a Stellar amount`
+    ),
   body('send_asset')
     .notEmpty()
     .withMessage('send_asset is required')
@@ -316,30 +351,61 @@ const contributionValidation = [
     .withMessage(`send_asset must be one of: ${SUPPORTED_ASSETS.join(', ')}`),
   body('display_name')
     .optional({ nullable: true })
-    .customSanitizer((val) => (typeof val === 'string' ? stripHtml(val).trim() : val))
-    .custom((value) => {
-      if (typeof value === 'string' && [...value].some((ch) => { const c = ch.charCodeAt(0); return c < 0x20 || c === 0x7F || (c >= 0x80 && c <= 0x9F); })) {
+    .customSanitizer(val => (typeof val === 'string' ? stripHtml(val).trim() : val))
+    .custom(value => {
+      if (
+        typeof value === 'string' &&
+        [...value].some(ch => {
+          const c = ch.charCodeAt(0);
+          return c < 0x20 || c === 0x7f || (c >= 0x80 && c <= 0x9f);
+        })
+      ) {
         throw new Error('Display name contains invalid control characters or null bytes');
       }
       return true;
     })
     .isLength({ max: 50 })
     .withMessage('Display name must be at most 50 characters'),
+  body('gift').optional({ nullable: true }).isObject().withMessage('gift must be an object'),
+  body('gift.recipient_email')
+    .if(body('gift').isObject({ strict: true }))
+    .trim()
+    .isLength({ max: 254 })
+    .withMessage('gift.recipient_email must be at most 254 characters')
+    .isEmail()
+    .withMessage('gift.recipient_email must be a valid email address')
+    .normalizeEmail(),
+  body('gift.recipient_name')
+    .if(body('gift').isObject({ strict: true }))
+    .customSanitizer(val => (typeof val === 'string' ? stripHtml(val).trim() : val))
+    .isLength({ min: 1, max: 100 })
+    .withMessage('gift.recipient_name must be between 1 and 100 characters'),
+  body('gift.message')
+    .optional({ nullable: true })
+    .customSanitizer(val => (typeof val === 'string' ? stripHtml(val).trim() : val))
+    .isLength({ max: 280 })
+    .withMessage('gift.message must be at most 280 characters'),
   body('tier_id')
     .optional({ nullable: true })
-    .custom((value) => {
+    .custom(value => {
       if (value === null || value === undefined || value === '') return true;
       if (!isUuid(value)) throw new Error('tier_id must be a valid UUID');
       return true;
     })
     .withMessage('tier_id must be a valid UUID'),
+  body('idempotency_key')
+    .optional({ nullable: true })
+    .isString()
+    .withMessage('idempotency_key must be a string')
+    .matches(/^[\x21-\x7e]{1,255}$/)
+    .withMessage('idempotency_key must be 1-255 printable ASCII characters without whitespace'),
 ];
 
 const withdrawalValidation = [
   body('campaign_id')
     .notEmpty()
     .withMessage('campaign_id is required')
-    .custom((value) => {
+    .custom(value => {
       if (!isUuid(value)) throw new Error('campaign_id must be a valid UUID');
       return true;
     }),
@@ -347,11 +413,16 @@ const withdrawalValidation = [
     .exists()
     .withMessage('amount is required')
     .isFloat({ gt: 0 })
-    .withMessage('amount must be greater than zero'),
+    .withMessage('amount must be greater than zero')
+    .bail()
+    .custom(value => isValidAmount(value))
+    .withMessage(
+      `amount must have at most ${STROOP_DECIMALS} decimal places and fit a Stellar amount`
+    ),
   body('destination_key')
     .notEmpty()
     .withMessage('destination_key is required')
-    .custom((value) => {
+    .custom(value => {
       try {
         Keypair.fromPublicKey(value);
         return true;
@@ -393,18 +464,21 @@ const createAnnouncementValidation = [
       const activeFrom = req.body.active_from;
       const startsAt = activeFrom ? new Date(activeFrom) : new Date();
       if (new Date(value).getTime() <= startsAt.getTime()) {
-        throw new Error(activeFrom ? 'active_until must be after active_from' : 'active_until must be in the future');
+        throw new Error(
+          activeFrom
+            ? 'active_until must be after active_from'
+            : 'active_until must be in the future'
+        );
       }
       return true;
     }),
 ];
 
 const announcementIdValidation = [
-  param('id')
-    .custom((value) => {
-      if (!isUuid(value)) throw new Error('id must be a valid UUID');
-      return true;
-    }),
+  param('id').custom(value => {
+    if (!isUuid(value)) throw new Error('id must be a valid UUID');
+    return true;
+  }),
 ];
 
 const getCampaignsValidation = [
@@ -442,13 +516,20 @@ function validateRequest(req, res, next) {
   const result = validationResult(req);
   if (result.isEmpty()) return next();
 
-  const fields = result.array().map((e) => ({
+  const fields = result.array().map(e => ({
     field: e.path || e.param,
     message: e.msg,
   }));
 
-  // Use explicit per-route configuration via req.validationErrorCode, default to 400
-  const statusCode = req.validationErrorCode || 400;
+  const usesUnprocessableEntity = Boolean(
+    req.validationErrorCode === 422 ||
+    (req.originalUrl &&
+      (req.originalUrl.includes('/contributions') || req.originalUrl.includes('/withdrawals'))) ||
+    (req.baseUrl &&
+      (req.baseUrl.includes('/contributions') || req.baseUrl.includes('/withdrawals'))) ||
+    (req.path && (req.path.includes('/contributions') || req.path.includes('/withdrawals')))
+  );
+  const statusCode = req.validationErrorCode || (usesUnprocessableEntity ? 422 : 400);
 
   return res.status(statusCode).json({
     error: {
@@ -478,6 +559,49 @@ function createValidateRequest(statusCode) {
   };
 }
 
+const DEDICATION_HONOREE_MAX = 100;
+const DEDICATION_MESSAGE_MAX = 1000;
+const DEDICATION_TYPES = ['in_honor_of', 'in_memory_of'];
+
+/**
+ * Validation for POST /api/contributions/:contributionId/dedication
+ * and PATCH /api/contributions/:contributionId/dedication (all fields optional on update).
+ */
+const dedicationValidation = [
+  body('honoree_name')
+    .customSanitizer(val => (typeof val === 'string' ? stripHtml(val).trim() : val))
+    .notEmpty()
+    .withMessage('honoree_name is required')
+    .isLength({ min: 1, max: DEDICATION_HONOREE_MAX })
+    .withMessage(`honoree_name must be between 1 and ${DEDICATION_HONOREE_MAX} characters`)
+    .custom(value => {
+      if (
+        typeof value === 'string' &&
+        [...value].some(ch => {
+          const c = ch.charCodeAt(0);
+          return c < 0x20 || c === 0x7f || (c >= 0x80 && c <= 0x9f);
+        })
+      ) {
+        throw new Error('honoree_name contains invalid control characters');
+      }
+      return true;
+    }),
+  body('message')
+    .optional({ nullable: true })
+    .customSanitizer(val => (typeof val === 'string' ? stripHtml(val).trim() : val))
+    .isLength({ max: DEDICATION_MESSAGE_MAX })
+    .withMessage(`message must be at most ${DEDICATION_MESSAGE_MAX} characters`),
+  body('dedication_type')
+    .optional({ nullable: true })
+    .customSanitizer(blankToNull)
+    .isIn(DEDICATION_TYPES)
+    .withMessage(`dedication_type must be one of: ${DEDICATION_TYPES.join(', ')}`),
+  body('is_public')
+    .optional({ nullable: true })
+    .isBoolean()
+    .withMessage('is_public must be a boolean'),
+];
+
 module.exports = {
   registerValidation,
   loginValidation,
@@ -497,6 +621,7 @@ module.exports = {
   createAnnouncementValidation,
   announcementIdValidation,
   getCampaignsValidation,
+  dedicationValidation,
   handleValidationErrors,
   isUuid,
   blankToNull,

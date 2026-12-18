@@ -90,7 +90,9 @@ describe('OpsCenter Component', () => {
     await user.click(screen.getByRole('button', { name: /Unlock Operations Centre/i }));
 
     await waitFor(() => {
-      expect(screen.getByRole('heading', { name: /System Health & Operations Centre/i })).toBeInTheDocument();
+      expect(
+        screen.getByRole('heading', { name: /System Health & Operations Centre/i })
+      ).toBeInTheDocument();
       expect(screen.getByText(/Horizon Node Health/i)).toBeInTheDocument();
       expect(screen.getByText(/Eco Clean Ocean/i)).toBeInTheDocument();
     });
@@ -118,6 +120,12 @@ describe('OpsCenter Component', () => {
         return Promise.resolve({ ok: true, json: () => Promise.resolve({ incidents: [] }) });
       }
       return Promise.resolve({ ok: true, json: () => Promise.resolve({ wallets: [] }) });
+  it('defaults to sessionStorage and does not persist key in localStorage', async () => {
+    const user = userEvent.setup();
+    global.fetch = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: () => Promise.resolve({ data: {}, incidents: [], wallets: [] }),
     });
 
     render(<OpsCenter />);
@@ -136,6 +144,61 @@ describe('OpsCenter Component', () => {
     await waitFor(() => {
       expect(screen.getByText('80')).toBeInTheDocument();
       expect(screen.queryByRole('status')).not.toBeInTheDocument();
+    const rememberCheckbox = screen.getByRole('checkbox', {
+      name: /Remember key/i,
+    });
+    expect(rememberCheckbox).not.toBeChecked();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+
+    const input = screen.getByPlaceholderText(/Enter key/i);
+    await user.type(input, 'session_only_key');
+    await user.click(screen.getByRole('button', { name: /Unlock Operations Centre/i }));
+
+    expect(sessionStorage.getItem('cp_ops_api_key')).toBe('session_only_key');
+    expect(localStorage.getItem('cp_ops_api_key')).toBeNull();
+  });
+
+  it('shows warning and stores in localStorage when rememberKey is checked', async () => {
+    const user = userEvent.setup();
+    global.fetch = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: () => Promise.resolve({ data: {}, incidents: [], wallets: [] }),
+    });
+
+    render(<OpsCenter />);
+
+    const rememberCheckbox = screen.getByRole('checkbox', {
+      name: /Remember key/i,
+    });
+    await user.click(rememberCheckbox);
+    expect(rememberCheckbox).toBeChecked();
+
+    expect(screen.getByRole('alert')).toHaveTextContent(/Warning.*localStorage.*XSS/i);
+
+    const input = screen.getByPlaceholderText(/Enter key/i);
+    await user.type(input, 'local_persisted_key');
+    await user.click(screen.getByRole('button', { name: /Unlock Operations Centre/i }));
+
+    expect(localStorage.getItem('cp_ops_api_key')).toBe('local_persisted_key');
+  });
+
+  it('clears stale keys on 401 and 403 unauthorized responses', async () => {
+    sessionStorage.setItem('cp_ops_api_key', 'stale_key');
+    localStorage.setItem('cp_ops_api_key', 'stale_key');
+
+    global.fetch = vi.fn().mockResolvedValue({
+      ok: false,
+      status: 401,
+      json: () => Promise.resolve({ error: 'Unauthorized' }),
+    });
+
+    render(<OpsCenter />);
+
+    await waitFor(() => {
+      expect(screen.getByText(/Authentication failed: Invalid OPS_API_KEY/i)).toBeInTheDocument();
+      expect(sessionStorage.getItem('cp_ops_api_key')).toBeNull();
+      expect(localStorage.getItem('cp_ops_api_key')).toBeNull();
     });
   });
 });

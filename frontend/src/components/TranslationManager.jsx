@@ -53,7 +53,9 @@ export default function TranslationManager({ campaignId }) {
       >
         <option value="">Select a language...</option>
         {LANGUAGES.map((l) => (
-          <option key={l.code} value={l.code}>{l.label} ({l.code})</option>
+          <option key={l.code} value={l.code}>
+            {l.label} ({l.code})
+          </option>
         ))}
       </select>
 
@@ -75,6 +77,7 @@ export default function TranslationManager({ campaignId }) {
       />
 
       <button
+        type="button"
         onClick={handleSave}
         disabled={saving}
         className="px-4 py-2 bg-indigo-600 text-white rounded-lg hover:bg-indigo-700 text-sm font-medium disabled:opacity-50"

@@ -7,7 +7,26 @@ In development, browse the interactive API docs at `GET /api/docs`.
 ## Important Notes
 
 ### Timestamps
+
 All timestamps (like campaign deadlines) **must be in ISO 8601 format with a UTC timezone indicator (Z suffix)**, e.g., `2026-12-31T23:59:59.999Z`. The server will treat all timestamps as UTC for validation and storage.
+
+### Public API lifecycle
+
+`GET /api/v1/changelog` returns the v1 changelog without authentication. To announce a sunset, configure both `PUBLIC_API_DEPRECATION_DATE` and `PUBLIC_API_SUNSET_DATE` as ISO 8601 timestamps, with the sunset later than the deprecation date. The v1 API will then include the RFC 9745 `Deprecation` header, the HTTP-date `Sunset` header, and a `Link` to the changelog on every response. Leave either variable unset to avoid announcing a deprecation.
+
+## Recurring contribution architecture
+
+The canonical subsystem for recurring contributions uses Stellar Claimable Balance schedules (`/api/campaigns/:id/subscriptions`). Complete architectural specifications, worker retry semantics, data model diagrams, and migration plans for superseded paths are documented in [`docs/recurring-contributions-architecture.md`](../docs/recurring-contributions-architecture.md).
+
+### Subscriptions endpoints
+
+- `POST /api/campaigns/:id/subscriptions` - Enable a recurring pledge on a campaign.
+- `POST /api/campaigns/:id/subscriptions/prepare` - Prepare unsigned XDR for Freighter signing.
+- `POST /api/campaigns/:id/subscriptions/submit` - Submit signed XDR from Freighter.
+- `DELETE /api/campaigns/:id/subscriptions/:subscriptionId` - Cancel future installments (> 7 days out).
+- `GET /api/subscriptions/mine` - List authenticated contributor's subscriptions and claim status.
+
+> **Note on Deprecated Paths**: Legacy recurring contribution cron endpoints under `/api/users/me/recurring-contributions` (`recurring_contributions` table) are superseded and planned for deprecation. See the migration plan in `docs/recurring-contributions-architecture.md`.
 
 ## Contribution conversion model
 
@@ -23,11 +42,48 @@ All timestamps (like campaign deadlines) **must be in ISO 8601 format with a UTC
 
 Authenticated. Returns the current profile, including `email_verified` (boolean), `kyc_status` (`unverified`, `pending`, `verified`, `rejected`) and `kyc_completed_at`.
 
+### Account data export
+
+Authenticated users can request a portable JSON archive of their own records.
+
+- `POST /api/users/me/exports` — queue an export. Returns `202` with the export
+  id/status. A user may have only one `pending` export at a time (`409`).
+- `GET /api/users/me/exports` — list the caller's exports and their status.
+- `GET /api/users/me/exports/:id/download` — return a short-lived signed
+  download URL for a completed export. The export id is always scoped to the
+  authenticated user, so another user's export returns `404`. Completed
+  archives expire after 24 hours (`410` after expiry) and download URLs expire
+  after one hour.
+
+The archive includes the scopes below. It never includes password hashes,
+wallet secret ciphertext, API key hashes, device fingerprints, session IP
+addresses/user agents, or any row belonging to another user.
+
+| Scope                      | Contents                                                            |
+| -------------------------- | ------------------------------------------------------------------- |
+| `profile`                  | Account id, email, name, role, wallet public key, created timestamp |
+| `creator_campaigns`        | Campaigns created by the caller                                     |
+| `creator_milestones`       | Milestones belonging to the caller's campaigns                      |
+| `campaign_updates`         | Updates authored by the caller                                      |
+| `contributions`            | Contributions sent from the caller's wallet                         |
+| `notification_preferences` | Account-level notification settings                                 |
+| `category_follows`         | Followed campaign categories                                        |
+| `notifications`            | In-app notifications addressed to the caller                        |
+| `referrals`                | Referral links created by the caller                                |
+| `disputes`                 | Disputes raised by the caller                                       |
+| `subscriptions`            | Recurring contribution records                                      |
+| `credentials`              | API-key metadata (never the key hash or secret)                     |
+| `sessions`                 | Session id/timestamps and coarse region only                        |
+
+Export requests and downloads are written to the append-only `audit_logs`
+table as `user_data_export_requested` and `user_data_export_downloaded`.
+
 ### `GET /api/users/verify-email`
 
 Public. Validates a verification token and marks the associated user's email as verified.
 
 Query params:
+
 - `token` (required): The UUID token sent via email.
 
 Returns `200` on success or `400/410` if the token is invalid or expired (> 24 hours).
@@ -47,6 +103,58 @@ Response includes `redirect_url` or `session_token`, plus the updated user. Pers
 
 KYC provider callback. Updates the matched user to `verified` or `rejected` from provider status. The campaign creation gate is controlled by `KYC_REQUIRED_FOR_CAMPAIGNS` and defaults to enabled; set it to `false` for testnet/dev.
 
+### `POST /api/webhooks`
+
+Authenticated user endpoint (`developer` or `full` scope). Registers a webhook URL for lifecycle events (`campaign.funded`, `contribution.received`, `milestone.approved`, `withdrawal.completed`). Returns endpoint details and single-reveal signing secret.
+
+### `GET /api/webhooks`
+
+Lists active webhooks owned by the authenticated user with masked `secret_hint`.
+
+### `DELETE /api/webhooks/:id`
+
+Revokes a registered webhook endpoint.
+
+### `POST /api/webhooks/:id/rotate`
+
+Rotates a webhook signing secret with an optional `grace_period_hours` (default 24h, 1–72h).
+
+### `POST /api/webhooks/:id/test`
+
+Dispatches a synthetic test event through the live delivery pipeline for endpoint verification and latency measurement. Body accepts optional `{ event_type: "contribution.received" }`. Returns delivery status, HTTP response code, and latency in milliseconds.
+
+### `GET /api/webhooks/deliveries`
+
+Lists webhook delivery logs. Supports query parameters `limit` (1–200, default 50), `offset` (default 0), `page` (1-based), `webhook_id`, `status` (`pending`, `delivering`, `delivered`, `failed`, `retrying`), and `event_type`. Returns paginated envelope with `total`, `page`, `limit`, `offset`, and `deliveries` when `paginate=true` or pagination parameters are passed.
+
+### `GET /api/webhooks/:id/deliveries`
+
+Returns paginated delivery history scoped strictly to webhook `:id`.
+
+### `GET /api/webhooks/deliveries/:id`
+
+Returns detailed delivery object, payload, response snippet, and individual attempt timestamps and latencies.
+
+### `POST /api/webhooks/deliveries/:id/replay`
+
+Replays a failed or retrying delivery attempt.
+
+### `POST /api/campaigns/:id/webhooks`
+
+Registers a campaign-scoped webhook for contribution events. Authenticated to campaign owner/manager.
+
+### `GET /api/campaigns/:id/webhooks`
+
+Lists webhooks for a campaign.
+
+### `POST /api/campaigns/:id/webhooks/:wid/test`
+
+Dispatches a test event for a campaign webhook.
+
+### `GET /api/campaigns/:id/webhooks/:wid/deliveries`
+
+Returns paginated delivery history for a campaign webhook.
+
 ### `POST /api/campaigns`
 
 Authenticated creator/admin endpoint. The user must have `email_verified=true`. Additionally, when `KYC_REQUIRED_FOR_CAMPAIGNS` is not `false`, the user must have `kyc_status=verified`; otherwise the API returns `403` with `code=KYC_REQUIRED` or `code=EMAIL_NOT_VERIFIED`.
@@ -58,6 +166,16 @@ Get a DEX quote before submitting a conversion contribution.
 Query params:
 
 - `send_asset` (required): `XLM` or `USDC`
+- `gift` (optional): `{ recipient_name, recipient_email, message? }`. The
+  recipient is notified only after the Stellar payment is confirmed and
+  indexed. `recipient_name` is limited to 100 characters, `recipient_email`
+  must be valid, and `message` is limited to 280 characters.
+
+Gift notifications are written to a database-backed outbox in the same
+transaction that records the confirmed contribution. Email delivery retries
+with exponential backoff; registered recipients also receive an in-app
+notification. Gift data is not added to the public contribution response.
+
 - `dest_asset` (required): `XLM` or `USDC`
 - `dest_amount` (required): amount the campaign should receive
 
@@ -240,13 +358,191 @@ Success response (`200`):
 ]
 ```
 
+### `GET /api/contributions/:id/refund-status`
+
+Fetch comprehensive contribution refund status tracking details, including stage, timeline events, and estimated completion times.
+
+Accessible by:
+
+- The contributor who made the contribution
+- The campaign creator or managers
+- Platform administrators
+
+Success response (`200`):
+
+```json
+{
+  "contribution_id": "c-1",
+  "campaign_id": "camp-1",
+  "campaign_title": "Clean Water Initiative",
+  "contributor_wallet": "GBBD...",
+  "amount": 100,
+  "asset": "native",
+  "refunded_amount": 0,
+  "remaining_refundable_amount": 100,
+  "refund_status": "pending",
+  "stage": "review",
+  "stage_label": "Under Review",
+  "stage_description": "The refund request has been submitted and is awaiting creator or administrator review.",
+  "estimated_completion_at": "2026-10-25T12:00:00.000Z",
+  "estimated_duration_seconds": 259200,
+  "estimated_time_text": "2–3 business days",
+  "tx_hash": null,
+  "stellar_tx_url": null,
+  "rejection_reason": null,
+  "failure_reason": null,
+  "events": [
+    {
+      "type": "contribution_confirmed",
+      "title": "Contribution confirmed",
+      "description": "Contributed 100 native",
+      "timestamp": "2026-09-01T12:00:00.000Z",
+      "completed": true
+    },
+    {
+      "type": "campaign_failed",
+      "title": "Campaign ended below goal",
+      "description": "The campaign did not reach its funding target by the deadline.",
+      "timestamp": "2026-09-10T00:00:00.000Z",
+      "completed": true
+    },
+    {
+      "type": "refund_requested",
+      "title": "Refund requested",
+      "description": "Reason: Campaign did not reach goal",
+      "timestamp": "2026-09-12T00:00:00.000Z",
+      "completed": true
+    }
+  ],
+  "created_at": "2026-09-01T12:00:00.000Z",
+  "updated_at": "2026-09-12T00:00:00.000Z"
+}
+```
+
+### `POST /api/contributions/:id/refund`
+
+Request or trigger an on-chain refund for an eligible contribution belonging to a failed campaign.
+
+Success response (`200`):
+
+```json
+{
+  "success": true,
+  "tx_hash": "b7263161...",
+  "refund_status": "completed"
+}
+```
+
+Error responses:
+
+- `400`: If campaign is not failed (`"Refunds are only available for failed campaigns"`).
+- `404`: If contribution does not exist.
+- `409`: If contribution has already been refunded.
+- `502`: If on-chain refund invocation fails.
+
+## Campaign Data Room API
+
+Secure campaign attachments and due diligence repository with role-based access control (`public`, `backer`, `viewer`, `editor`, `manager`, `owner`).
+
+### `GET /api/campaigns/:id/data-room/files`
+
+List data room attachments visible to the caller based on their resolved role.
+Supported query parameters:
+- `category` (optional): Filter by category (`pitch_deck`, `financials`, `legal`, `technical`, `diligence`, `governance`, `other`).
+- `search` (optional): Case-insensitive search on title, original filename, or description.
+- `limit` (optional, default `50`, max `100`): Results limit.
+- `offset` (optional, default `0`): Pagination offset.
+
+Success response (`200`):
+```json
+{
+  "files": [
+    {
+      "id": "22222222-2222-2222-2222-222222222222",
+      "campaign_id": "11111111-1111-1111-1111-111111111111",
+      "name": "Q3 2026 Audited Financials",
+      "original_filename": "q3_financials.pdf",
+      "file_url": "https://storage.crowdpay.org/campaigns/.../q3_financials.pdf",
+      "file_size": 1048576,
+      "mime_type": "application/pdf",
+      "category": "financials",
+      "access_level": "backer",
+      "description": "Audited quarterly report by independent accounting firm.",
+      "status": "active",
+      "can_manage": true,
+      "created_at": "2026-09-01T12:00:00.000Z",
+      "updated_at": "2026-09-01T12:00:00.000Z"
+    }
+  ],
+  "total": 1,
+  "user_role": "owner",
+  "can_upload": true,
+  "can_view_logs": true,
+  "categories_summary": {
+    "pitch_deck": 0,
+    "financials": 1,
+    "legal": 0,
+    "technical": 0,
+    "diligence": 0,
+    "governance": 0,
+    "other": 0
+  }
+}
+```
+
+### `POST /api/campaigns/:id/data-room/files`
+
+Upload or register a document attachment to the campaign data room. Requires `editor`, `manager`, `owner`, or `admin` role. Users cannot set an `access_level` higher than their own role.
+
+Supports `multipart/form-data` file uploads (up to 25MB) or JSON metadata registration for external links.
+
+Body parameters:
+- `name` (required): Document title.
+- `category` (optional, default `'other'`): Category tag.
+- `access_level` (optional, default `'backer'`): Minimum role required (`public`, `backer`, `viewer`, `editor`, `manager`, `owner`).
+- `file` (optional, multipart): Binary file upload.
+- `file_url` (optional, if JSON): External or storage URL.
+- `description` (optional): Additional notes or context.
+
+Success response (`201`):
+```json
+{
+  "id": "22222222-2222-2222-2222-222222222222",
+  "name": "Pitch Deck 2026",
+  "category": "pitch_deck",
+  "access_level": "backer",
+  "file_url": "https://...",
+  "can_manage": true
+}
+```
+
+### `GET /api/campaigns/:id/data-room/files/:fileId`
+
+Retrieve metadata for a specific data room document. Verifies role-based read permissions and logs a view event in the audit access trail.
+
+### `GET /api/campaigns/:id/data-room/files/:fileId/download`
+
+Retrieve download metadata and URL for an authorized document. Verifies permissions and logs a download event in the audit trail.
+
+### `PATCH /api/campaigns/:id/data-room/files/:fileId`
+
+Update document title, category, description, or access level. Restricted to document uploaders (for editors) or campaign managers/owners/admins.
+
+### `DELETE /api/campaigns/:id/data-room/files/:fileId`
+
+Soft-delete a document from the data room. Restricted to document uploaders (for editors) or campaign managers/owners/admins.
+
+### `GET /api/campaigns/:id/data-room/access-logs`
+
+Retrieve chronological audit access logs (views, downloads, uploads, updates, deletions) with user identity and IP tracking. Restricted to `manager`, `owner`, and `admin` roles.
+
 ### `GET /api/withdrawals/capabilities`
 
 Returns whether the authenticated user may perform **platform** signing/rejection (`can_approve_platform`). If `PLATFORM_APPROVER_USER_ID` is set in the backend environment, only that user’s JWT subject matches; otherwise (dev only) any authenticated user may act as platform for API calls.
 
 ### `POST /api/withdrawals/request`
 
-Create a pending withdrawal request (creator only). Verifies multisig on the campaign wallet, ensures the campaign is `active` or `funded`, and rejects if another `pending` withdrawal already exists for the same campaign.
+Create a pending withdrawal request (creator only). Verifies multisig on the campaign wallet, ensures the campaign is `active` or `funded`, and rejects if another `pending` withdrawal already exists for the same campaign. Requests are also subject to a per-user rolling-window velocity limit; see [Velocity limits](#velocity-limits-for-withdrawal-and-refund-attempts).
 
 Body:
 
@@ -263,6 +559,34 @@ Errors:
 - `403` not the campaign creator
 - `409` campaign status not eligible, or duplicate pending withdrawal
 - `422` multisig configuration invalid
+- `429` withdrawal velocity limit exceeded (includes `Retry-After` and `retry_after`)
+
+### Velocity limits for withdrawal and refund attempts
+
+`POST /api/withdrawals/request` and `POST /api/refund-requests` count the
+actor's requests inside a rolling window before creating a new row. The limit
+is enforced from the existing `withdrawal_requests` / `refund_requests` tables,
+so it survives process restarts and is shared by every API instance.
+
+When the limit is reached the API responds with `429 Too Many Requests`:
+
+```json
+{
+  "error": "Too Many Requests",
+  "code": "VELOCITY_LIMIT_EXCEEDED",
+  "message": "Withdrawal velocity limit exceeded. Please try again later.",
+  "retry_after": 3600,
+  "limit": 5,
+  "window_seconds": 3600
+}
+```
+
+The response also carries a `Retry-After` header in seconds. Defaults are 5
+withdrawal attempts and 10 refund attempts per actor per hour. Tune them with
+`WITHDRAWAL_VELOCITY_MAX_REQUESTS`, `WITHDRAWAL_VELOCITY_WINDOW_SECONDS`,
+`REFUND_VELOCITY_MAX_REQUESTS`, and `REFUND_VELOCITY_WINDOW_SECONDS`. Setting a
+max to `0` disables that limit. See `docs/velocity-limits.md` for operational
+and security details.
 
 ### `POST /api/withdrawals/:id/approve/creator`
 
@@ -373,6 +697,104 @@ Body:
 
 - `reason` (required)
 
+## Sponsor matching
+
+Sponsor matching lets a sponsor pledge a pool of funds that is released contribution by contribution. Full behaviour, limits and operational notes live in [`docs/sponsor-matching.md`](../docs/sponsor-matching.md).
+
+### `POST /api/campaigns/:id/matches`
+
+Authenticated. Creates a matching pledge for the campaign.
+
+```json
+{ "match_ratio": 1, "pledge_amount": "1000" }
+```
+
+- `match_ratio` — match multiplier in `(0, 100]` (`1` is 1:1, `2` is 2:1).
+- `pledge_amount` — positive amount in the campaign asset, below `1e13`.
+
+Returns `201` with the created pledge row. `400` on validation failure, `404` when the campaign does not exist, and `409` with `code: "DUPLICATE_MATCHING_PLEDGE"` when the caller already holds an active pledge for this campaign (enforced by a partial unique index, so concurrent duplicate requests are deterministic) or `code: "CAMPAIGN_NOT_MATCHABLE"` when the campaign is closed.
+
+### `GET /api/campaigns/:id/matches`
+
+Public. Aggregated pool progress for the campaign widget and the campaign page:
+
+```json
+{
+  "campaignId": "…",
+  "matches": [
+    {
+      "id": "…",
+      "sponsorName": "Alice",
+      "matchRatio": 1,
+      "pledgeAmount": 1000,
+      "matchedAmount": 250,
+      "remainingAmount": 750,
+      "status": "active",
+      "contributionCount": 2,
+      "totalContributed": 250,
+      "createdAt": "…"
+    }
+  ],
+  "totalPledged": 1000,
+  "totalMatched": 250,
+  "remainingPoolAmount": 750,
+  "activePoolCount": 1,
+  "exhaustedPoolCount": 0,
+  "percentageUsed": 25
+}
+```
+
+Sponsor user IDs are deliberately omitted — this endpoint is unauthenticated.
+
+### `PATCH /api/campaigns/:id/matches/:matchId/complete`
+
+Authenticated. Closes a pledge so unspent funds become reclaimable. Only the sponsor or the campaign creator may call it (`403` otherwise, `404` for an unknown pledge, `409` when it is already completed).
+
+### `GET /api/user/sponsor-matches`
+
+Authenticated. Every pledge held by the caller across all campaigns.
+
+## Embeddable campaign progress widget
+
+### `GET /api/campaigns/:id/widget`
+
+Public, permissive CORS, `Cache-Control: public, max-age=30`. This is the single payload rendered by the iframe embed at `/embed/campaigns/:id` and by the script at `/embed-widget.js`.
+
+```json
+{
+  "id": "…",
+  "title": "Solar grid",
+  "description": "Community owned solar",
+  "raised_amount": 5000,
+  "target_amount": 10000,
+  "asset_type": "USDC",
+  "status": "active",
+  "contributor_count": 25,
+  "days_remaining": 10,
+  "progress_percentage": 50,
+  "contribution_url": "https://…/campaigns/…",
+  "milestones": [
+    {
+      "id": "m-1",
+      "title": "Design",
+      "release_percentage": 50,
+      "sort_order": 0,
+      "status": "released"
+    }
+  ],
+  "milestone_summary": { "total": 2, "released": 1, "approved": 0, "submitted": 0, "pending": 1 },
+  "recent_backers": [{ "name": "Alice", "amount": 250 }],
+  "impact": {}
+}
+```
+
+Privacy and safety notes:
+
+- Only public summary fields are returned — no creator or contributor identifiers, wallet addresses, emails, or transaction hashes.
+- Hidden and soft-deleted campaigns return `404`.
+- `recent_backers` honours the campaign's `show_backer_amounts` flag and each contributor's `contributor_privacy` preference (`anonymous` contributors are never listed, `amount_only` contributors never leak a display name, and hidden amounts are returned as `null`).
+- `GET /api/embed/:campaignId/stats` remains available for backwards compatibility but is not used by the widget.
+
 ## Auditability and traceability
 
 - Every indexed contribution stores:
@@ -411,3 +833,56 @@ The backend also logs a **warning** every 5 minutes if any wallet is in that sta
 - withdrawal request creation with multisig validation
 - withdrawal creator/platform approval flow
 - withdrawal denial paths (missing creator approval, insufficient signatures)
+
+## Creator payout forecast and reserve breakdown
+
+Both endpoints require authentication and are scoped to the campaign's creator
+(or a platform admin). They read live data from `campaigns`,
+`contributions`, `withdrawal_requests`, `recurring_payout_schedules`, and
+`treasury_policies`. No write side effects.
+
+### GET /api/creator/campaigns/:campaignId/payout-forecast
+
+Query parameters:
+
+| name    | type    | default | bounds  |
+| ------- | ------- | ------- | ------- |
+| horizon | integer | 6       | 1 .. 24 |
+
+Response fields:
+
+- campaign_id, asset_type, horizon_months
+- opening_balance, reserve_today, available_today
+- projected_total_payout
+- months[]: { month, projected_payout, projected_balance_after, payouts[] }
+- reserve_breakdown: { platform_fees, pending_withdrawals, scheduled_payouts, unallocated_reserve }
+- constraints: { min_hold_days, max_single_withdrawal_pct, withdrawal_cooldown_hours, require_auditor_for_above, wallet_mode, contract_id }
+- generated_at
+
+Errors: 401 unauthenticated, 403 not creator/admin, 404 unknown campaign,
+422 horizon out of range.
+
+### GET /api/creator/campaigns/:campaignId/reserve
+
+Returns the reserve breakdown without walking the horizon. Same reserve_breakdown
+and constraints shape as the forecast, plus campaign_id, asset_type, balance,
+reserve, available, scheduled_payouts[], generated_at.
+
+### Reserve semantics
+
+reserve is capped at balance and equals:
+
+- platform_fees - unsettled platform fee on non-refunded contributions
+- pending_withdrawals - withdrawals in any pending state
+- scheduled_payouts - one run per active recurring schedule
+  (fixed amount, or percentage * balance when amount is null)
+
+unallocated_reserve = reserve - (fees + pending + scheduled), always >= 0; it is
+only non-zero when the balance cap kicked in.
+
+### Forecast semantics
+
+Deterministic projection, not a guarantee. Each month consumes the next run of
+each active schedule, capping a payout at the remaining projected balance.
+projected_total_payout is the sum across the horizon. No new funds, fees, or
+refunds are assumed.

@@ -8,9 +8,17 @@ const { Keypair } = require('@stellar/stellar-sdk');
 const db = require('../config/database');
 const logger = require('../config/logger');
 const { ensureCustodialAccountFundedAndTrusted } = require('../services/stellarService');
-const { sendEmail, sendWelcomeEmail, sendWalletFundingFailedEmail } = require('../services/emailService');
+const {
+  sendEmail,
+  sendWelcomeEmail,
+  sendWalletFundingFailedEmail,
+} = require('../services/emailService');
 const { requireAuth } = require('../middleware/auth');
-const { encryptWalletSecret } = require('../services/walletSecrets');
+const {
+  encryptTotpSecret,
+  encryptWalletSecret,
+  withDecryptedTotpSecret,
+} = require('../services/walletSecrets');
 const { isKycRequiredForCampaigns } = require('../services/kycProvider');
 const { startKycForUser, getKycStatusForUser } = require('../services/kycService');
 const {
@@ -19,6 +27,8 @@ const {
   checkLoginAnomalies,
 } = require('../services/sessionService');
 const asyncHandler = require('../utils/asyncHandler');
+const withTransaction = require('../utils/withTransaction');
+const authService = require('../services/authService');
 const {
   registerValidation,
   loginValidation,
@@ -27,6 +37,32 @@ const {
   validateRequest,
   validateRequestAsError,
 } = require('../middleware/validation');
+
+const USER_COLUMNS = [
+  'id',
+  'email',
+  'password_hash',
+  'name',
+  'wallet_public_key',
+  'wallet_secret_encrypted',
+  'role',
+  'kyc_status',
+  'kyc_provider_reference',
+  'kyc_completed_at',
+  'is_admin',
+  'totp_secret',
+  'totp_enabled',
+  'backup_codes',
+  'totp_failed_attempts',
+  'totp_locked_until',
+  'enforce_2fa',
+  'country',
+  'verification_status',
+  'verification_tier',
+  'persona_inquiry_id',
+  'contributor_privacy',
+  'created_at',
+].join(', ');
 
 /**
  * @openapi
@@ -39,8 +75,13 @@ const ACCESS_TOKEN_COOKIE_NAME = 'cp_token';
 const REFRESH_TOKEN_COOKIE_NAME = 'cp_refresh_token';
 const REFRESH_TOKEN_COOKIE_MAX_AGE = 7 * 24 * 60 * 60 * 1000;
 const PASSWORD_RESET_TTL_MS = 60 * 60 * 1000;
-const FORGOT_PASSWORD_MESSAGE =
-  'If that email exists, a password reset link has been sent.';
+const FORGOT_PASSWORD_MESSAGE = 'If that email exists, a password reset link has been sent.';
+
+async function verifyUserTotp(user, code) {
+  return withDecryptedTotpSecret(user.totp_secret, user.id, secret =>
+    totpService.verifyTotp(secret, code)
+  );
+}
 
 function parseJwtExpiresIn(value) {
   const match = String(value).match(/^(\d+)([smhd])$/);
@@ -91,7 +132,7 @@ const registerEmailLimiter = rateLimit({
   standardHeaders: true,
   legacyHeaders: false,
   skip: () => isTest,
-  keyGenerator: (req) => {
+  keyGenerator: req => {
     return String((req.body?.email || '').trim().toLowerCase());
   },
 });
@@ -123,7 +164,7 @@ const totpChallengeEmailLimiter = rateLimit({
   standardHeaders: true,
   legacyHeaders: false,
   skip: () => isTest,
-  keyGenerator: (req) => String((req.body?.email || '').trim().toLowerCase()),
+  keyGenerator: req => String((req.body?.email || '').trim().toLowerCase()),
 });
 
 const TOTP_MAX_CONSECUTIVE_FAILURES = 10;
@@ -141,8 +182,8 @@ function generateTokens(user) {
   const accessToken = jwt.sign(
     {
       sub: user.id.toString(),
-      iss: 'https://crowdpay.io',
-      aud: 'crowdpay-api',
+      iss: process.env.JWT_ISSUER || 'https://crowdpay.io',
+      aud: process.env.JWT_AUDIENCE || 'crowdpay-api',
       userId: user.id,
       email: user.email,
       is_admin: user.is_admin,
@@ -212,10 +253,7 @@ async function validateRefreshToken(token) {
 
 async function revokeRefreshToken(token) {
   const tokenHash = hashToken(token);
-  await db.query(
-    `UPDATE refresh_tokens SET revoked_at = NOW() WHERE token_hash = $1`,
-    [tokenHash]
-  );
+  await db.query(`UPDATE refresh_tokens SET revoked_at = NOW() WHERE token_hash = $1`, [tokenHash]);
 }
 
 async function rotateRefreshToken(oldToken, userId) {
@@ -223,674 +261,771 @@ async function rotateRefreshToken(oldToken, userId) {
   return createRefreshToken(userId);
 }
 
-router.post('/register', registerLimiter, registerEmailLimiter, registerValidation, validateRequest, async (req, res) => {
-  /**
-   * @openapi
-   * /api/auth/register:
-   *   post:
-   *     tags: [Users]
-   *     summary: Register a new user
-   *     requestBody:
-   *       required: true
-   *       content:
-   *         application/json:
-   *           schema:
-   *             type: object
-   *             required: [email, password, name]
-   *             properties:
-   *               email: { type: string, format: email }
-   *               password: { type: string, minLength: 6 }
-   *               name: { type: string }
-   *               role: { type: string, enum: [contributor, creator] }
-   *     responses:
-   *       201:
-   *         description: Created
-   *         content:
-   *           application/json:
-   *             schema:
-   *               type: object
-   *               required: [token, user]
-   *               properties:
-   *                 token: { type: string }
-   *                 user:
-   *                   type: object
-   *                   properties:
-   *                     id: { type: integer }
-   *                     email: { type: string, format: email }
-   *                     name: { type: string }
-   *                     wallet_public_key: { type: string }
-   *                     role: { type: string }
-   *                     kyc_status: { type: string }
-   *                     kyc_completed_at: { type: string, nullable: true }
-   *                     kyc_required_for_campaigns: { type: boolean }
-   *       409:
-   *         description: Email already registered
-   *         content:
-   *           application/json:
-   *             schema:
-   *               type: object
-   *               properties:
-   *                 error: { type: string }
-   * /api/users/register:
-   *   post:
-   *     tags: [Users]
-   *     summary: Register a new user (alias of /api/auth/register)
-   *     requestBody:
-   *       required: true
-   *       content:
-   *         application/json:
-   *           schema:
-   *             type: object
-   *             required: [email, password, name]
-   *             properties:
-   *               email: { type: string, format: email }
-   *               password: { type: string, minLength: 6 }
-   *               name: { type: string }
-   *               role: { type: string, enum: [contributor, creator] }
-   *     responses:
-   *       201: { description: Created }
-   *       409: { description: Email already registered }
-   */
-  const { email, password, name, role } = req.body;
-  const normalizedEmail = String(email || '').trim().toLowerCase();
-  const normalizedName = String(name || '').trim();
-  const allowedRoles = new Set(['contributor', 'creator']);
-  const userRole = role || 'contributor';
-  if (!allowedRoles.has(userRole)) {
-    return res.status(400).json({ error: 'role must be contributor or creator' });
-  }
-
-  const existing = await db.query('SELECT id FROM users WHERE LOWER(email) = $1', [normalizedEmail]);
-  if (existing.rows.length > 0) {
-    return res.status(409).json({ error: 'Email already registered' });
-  }
-
-  const passwordHash = await bcrypt.hash(password, 10);
-
-  // Support freighter (non-custodial) registration where frontend provides wallet_public_key
-  let publicKey;
-  let encryptedSecret = null;
-  let secret = null;
-  const walletType = req.body.wallet_type || 'custodial';
-
-  if (walletType === 'freighter') {
-    publicKey = req.body.wallet_public_key;
-    // wallet_public_key validated by middleware when wallet_type=freighter
-    encryptedSecret = null;
-  } else {
-    const keypair = Keypair.random();
-    publicKey = keypair.publicKey();
-    secret = keypair.secret();
-    encryptedSecret = await encryptWalletSecret(secret, { walletPublicKey: publicKey });
-  }
-
-  const walletFundedAt = walletType === 'freighter' ? new Date() : null;
-
-  const { rows } = await db.query(
-    `INSERT INTO users (email, password_hash, name, wallet_public_key, wallet_secret_encrypted, role, wallet_type, wallet_funded_at)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-     RETURNING id, email, name, wallet_public_key, role, kyc_status, kyc_completed_at, wallet_type, wallet_funded_at, wallet_funding_failed_at`,
-    [normalizedEmail, passwordHash, normalizedName, publicKey, encryptedSecret, userRole, walletType, walletFundedAt]
-  );
-
-  const user = {
-    ...rows[0],
-    kyc_required_for_campaigns: isKycRequiredForCampaigns(),
-  };
-  const { accessToken } = generateTokens(user);
-  const { token: refreshToken, expiresAt } = await createRefreshToken(user.id);
-
-  // Get the refresh token ID for session tracking
-  const { rows: rtRows } = await db.query(
-    'SELECT id FROM refresh_tokens WHERE token_hash = $1',
-    [hashToken(refreshToken)]
-  );
-  const refreshTokenId = rtRows[0]?.id;
-
-  // Create user session
-  if (refreshTokenId) {
-    await createUserSession(user.id, refreshTokenId, req);
-  }
-
-  // Record successful login attempt
-  await recordLoginAttempt({
-    userId: user.id,
-    email: normalizedEmail,
-    ip: req.ip,
-    userAgent: req.headers['user-agent'],
-    success: true,
-  });
-
-  setRefreshTokenCookie(res, refreshToken, expiresAt);
-  setAccessTokenCookie(res, accessToken);
-
-  const requestId = req.id;
-  setImmediate(() => {
-    // Only fund and setup trustlines for custodial wallets
-    if (walletType === 'custodial' && secret) {
-      ensureCustodialAccountFundedAndTrusted({ publicKey, secret })
-        .then(async () => {
-          await db.query(
-            'UPDATE users SET wallet_funded_at = NOW(), wallet_funding_failed_at = NULL WHERE id = $1',
-            [user.id]
-          );
-          logger.info('Background Stellar funding/trustlines succeeded', { userId: user.id });
-        })
-        .catch(async (err) => {
-          logger.error('Background Stellar funding/trustlines failed', {
-            request_id: requestId,
-            userId: user.id,
-            error: err.message,
-          });
-          await db.query(
-            'UPDATE users SET wallet_funding_failed_at = NOW() WHERE id = $1',
-            [user.id]
-          );
-          sendWalletFundingFailedEmail({
-            to: normalizedEmail,
-            name: normalizedName,
-            walletPublicKey: publicKey,
-          }).catch((emailErr) => {
-            logger.error('Failed to send wallet funding failed email', {
-              userId: user.id,
-              error: emailErr.message,
-            });
-          });
-        });
+router.post(
+  '/register',
+  registerLimiter,
+  registerEmailLimiter,
+  registerValidation,
+  validateRequest,
+  asyncHandler(async (req, res) => {
+    /**
+     * @openapi
+     * /api/auth/register:
+     *   post:
+     *     tags: [Users]
+     *     summary: Register a new user
+     *     requestBody:
+     *       required: true
+     *       content:
+     *         application/json:
+     *           schema:
+     *             type: object
+     *             required: [email, password, name]
+     *             properties:
+     *               email: { type: string, format: email }
+     *               password: { type: string, minLength: 6 }
+     *               name: { type: string }
+     *               role: { type: string, enum: [contributor, creator] }
+     *     responses:
+     *       201:
+     *         description: Created
+     *         content:
+     *           application/json:
+     *             schema:
+     *               type: object
+     *               required: [token, user]
+     *               properties:
+     *                 token: { type: string }
+     *                 user:
+     *                   type: object
+     *                   properties:
+     *                     id: { type: integer }
+     *                     email: { type: string, format: email }
+     *                     name: { type: string }
+     *                     wallet_public_key: { type: string }
+     *                     role: { type: string }
+     *                     kyc_status: { type: string }
+     *                     kyc_completed_at: { type: string, nullable: true }
+     *                     kyc_required_for_campaigns: { type: boolean }
+     *       409:
+     *         description: Email already registered
+     *         content:
+     *           application/json:
+     *             schema:
+     *               type: object
+     *               properties:
+     *                 error: { type: string }
+     * /api/users/register:
+     *   post:
+     *     tags: [Users]
+     *     summary: Register a new user (alias of /api/auth/register)
+     *     requestBody:
+     *       required: true
+     *       content:
+     *         application/json:
+     *           schema:
+     *             type: object
+     *             required: [email, password, name]
+     *             properties:
+     *               email: { type: string, format: email }
+     *               password: { type: string, minLength: 6 }
+     *               name: { type: string }
+     *               role: { type: string, enum: [contributor, creator] }
+     *     responses:
+     *       201: { description: Created }
+     *       409: { description: Email already registered }
+     */
+    const { email, password, name, role } = req.body;
+    const normalizedEmail = String(email || '')
+      .trim()
+      .toLowerCase();
+    const normalizedName = String(name || '').trim();
+    const allowedRoles = new Set(['contributor', 'creator']);
+    const userRole = role || 'contributor';
+    if (!allowedRoles.has(userRole)) {
+      return res.status(400).json({ error: 'role must be contributor or creator' });
     }
 
-    sendWelcomeEmail({
-      to: normalizedEmail,
-      name: normalizedName,
-      walletPublicKey: publicKey,
-    }).catch((err) => {
-      logger.error('Welcome email failed', { request_id: requestId, error: err.message });
-    });
-  });
+    const existing = await db.query('SELECT id FROM users WHERE LOWER(email) = $1', [
+      normalizedEmail,
+    ]);
+    if (existing.rows.length > 0) {
+      return res.status(409).json({ error: 'Email already registered' });
+    }
 
-  res.status(201).json({ token: accessToken, user });
-});
+    const passwordHash = await bcrypt.hash(password, 10);
 
-router.post('/login', loginLimiter, loginValidation, validateRequest, async (req, res) => {
-  /**
-   * @openapi
-   * /api/auth/login:
-   *   post:
-   *     tags: [Users]
-   *     summary: Login
-   *     requestBody:
-   *       required: true
-   *       content:
-   *         application/json:
-   *           schema:
-   *             type: object
-   *             required: [email, password]
-   *             properties:
-   *               email: { type: string, format: email }
-   *               password: { type: string }
-   *     responses:
-   *       200:
-   *         description: OK
-   *         content:
-   *           application/json:
-   *             schema:
-   *               type: object
-   *               required: [token, user]
-   *               properties:
-   *                 token: { type: string }
-   *                 user:
-   *                   type: object
-   *                   properties:
-   *                     id: { type: integer }
-   *                     email: { type: string, format: email }
-   *                     name: { type: string }
-   *                     wallet_public_key: { type: string }
-   *                     role: { type: string }
-   *                     kyc_status: { type: string }
-   *                     kyc_completed_at: { type: string, nullable: true }
-   *                     kyc_required_for_campaigns: { type: boolean }
-   *       401:
-   *         description: Invalid credentials
-   *         content:
-   *           application/json:
-   *             schema:
-   *               type: object
-   *               properties:
-   *                 error: { type: string }
-   * /api/users/login:
-   *   post:
-   *     tags: [Users]
-   *     summary: Login (alias of /api/auth/login)
-   *     requestBody:
-   *       required: true
-   *       content:
-   *         application/json:
-   *           schema:
-   *             type: object
-   *             required: [email, password]
-   *             properties:
-   *               email: { type: string, format: email }
-   *               password: { type: string }
-   *     responses:
-   *       200: { description: OK }
-   *       401: { description: Invalid credentials }
-   */
-  const { email, password } = req.body;
-  const normalizedEmail = String(email || '').trim().toLowerCase();
-  const { rows } = await db.query('SELECT * FROM users WHERE LOWER(email) = $1', [normalizedEmail]);
+    // Support freighter (non-custodial) registration where frontend provides wallet_public_key
+    let publicKey;
+    let encryptedSecret = null;
+    let secret = null;
+    const walletType = req.body.wallet_type || 'custodial';
 
-  if (!rows.length || !(await bcrypt.compare(password, rows[0].password_hash))) {
-    // Record failed login attempt
+    if (walletType === 'freighter') {
+      publicKey = req.body.wallet_public_key;
+      // wallet_public_key validated by middleware when wallet_type=freighter
+      encryptedSecret = null;
+    } else {
+      const keypair = Keypair.random();
+      publicKey = keypair.publicKey();
+      secret = keypair.secret();
+      encryptedSecret = await encryptWalletSecret(secret, { walletPublicKey: publicKey });
+    }
+
+    const walletFundedAt = walletType === 'freighter' ? new Date() : null;
+
+    const { rows } = await db.query(
+      `INSERT INTO users (email, password_hash, name, wallet_public_key, wallet_secret_encrypted, role, wallet_type, wallet_funded_at)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+     RETURNING id, email, name, wallet_public_key, role, kyc_status, kyc_completed_at, wallet_type, wallet_funded_at, wallet_funding_failed_at`,
+      [
+        normalizedEmail,
+        passwordHash,
+        normalizedName,
+        publicKey,
+        encryptedSecret,
+        userRole,
+        walletType,
+        walletFundedAt,
+      ]
+    );
+
+    const user = {
+      ...rows[0],
+      kyc_required_for_campaigns: isKycRequiredForCampaigns(),
+    };
+    const { accessToken } = generateTokens(user);
+    const { token: refreshToken, expiresAt } = await createRefreshToken(user.id);
+
+    // Get the refresh token ID for session tracking
+    const { rows: rtRows } = await db.query('SELECT id FROM refresh_tokens WHERE token_hash = $1', [
+      hashToken(refreshToken),
+    ]);
+    const refreshTokenId = rtRows[0]?.id;
+
+    // Create user session
+    if (refreshTokenId) {
+      await createUserSession(user.id, refreshTokenId, req);
+    }
+
+    // Record successful login attempt
     await recordLoginAttempt({
+      userId: user.id,
       email: normalizedEmail,
       ip: req.ip,
       userAgent: req.headers['user-agent'],
-      success: false,
-      failureReason: 'Invalid credentials',
+      success: true,
     });
-    return res.status(401).json({ error: 'Invalid credentials' });
-  }
 
-  const user = rows[0];
+    setRefreshTokenCookie(res, refreshToken, expiresAt);
+    setAccessTokenCookie(res, accessToken);
 
-  const enforceResult = await totpService.enforce2faCheck(user);
-  if (enforceResult.enforced) {
-    return res.status(403).json({ error: enforceResult.message });
-  }
+    const requestId = req.id;
+    setImmediate(() => {
+      // Only fund and setup trustlines for custodial wallets
+      if (walletType === 'custodial' && secret) {
+        ensureCustodialAccountFundedAndTrusted({ publicKey, secret })
+          .then(async () => {
+            await db.query(
+              'UPDATE users SET wallet_funded_at = NOW(), wallet_funding_failed_at = NULL WHERE id = $1',
+              [user.id]
+            );
+            logger.info('Background Stellar funding/trustlines succeeded', { userId: user.id });
+          })
+          .catch(async err => {
+            logger.error('Background Stellar funding/trustlines failed', {
+              request_id: requestId,
+              userId: user.id,
+              error: err.message,
+            });
+            await db.query('UPDATE users SET wallet_funding_failed_at = NOW() WHERE id = $1', [
+              user.id,
+            ]);
+            sendWalletFundingFailedEmail({
+              to: normalizedEmail,
+              name: normalizedName,
+              walletPublicKey: publicKey,
+            }).catch(emailErr => {
+              logger.error('Failed to send wallet funding failed email', {
+                userId: user.id,
+                error: emailErr.message,
+              });
+            });
+          });
+      }
 
-  if (user.totp_enabled) {
+      sendWelcomeEmail({
+        to: normalizedEmail,
+        name: normalizedName,
+        walletPublicKey: publicKey,
+      }).catch(err => {
+        logger.error('Welcome email failed', { request_id: requestId, error: err.message });
+      });
+    });
+
+    res.status(201).json({ token: accessToken, user });
+  })
+);
+
+router.post(
+  '/login',
+  loginLimiter,
+  loginValidation,
+  validateRequest,
+  asyncHandler(async (req, res) => {
+    /**
+     * @openapi
+     * /api/auth/login:
+     *   post:
+     *     tags: [Users]
+     *     summary: Login
+     *     requestBody:
+     *       required: true
+     *       content:
+     *         application/json:
+     *           schema:
+     *             type: object
+     *             required: [email, password]
+     *             properties:
+     *               email: { type: string, format: email }
+     *               password: { type: string }
+     *     responses:
+     *       200:
+     *         description: OK
+     *         content:
+     *           application/json:
+     *             schema:
+     *               type: object
+     *               required: [token, user]
+     *               properties:
+     *                 token: { type: string }
+     *                 user:
+     *                   type: object
+     *                   properties:
+     *                     id: { type: integer }
+     *                     email: { type: string, format: email }
+     *                     name: { type: string }
+     *                     wallet_public_key: { type: string }
+     *                     role: { type: string }
+     *                     kyc_status: { type: string }
+     *                     kyc_completed_at: { type: string, nullable: true }
+     *                     kyc_required_for_campaigns: { type: boolean }
+     *       401:
+     *         description: Invalid credentials
+     *         content:
+     *           application/json:
+     *             schema:
+     *               type: object
+     *               properties:
+     *                 error: { type: string }
+     * /api/users/login:
+     *   post:
+     *     tags: [Users]
+     *     summary: Login (alias of /api/auth/login)
+     *     requestBody:
+     *       required: true
+     *       content:
+     *         application/json:
+     *           schema:
+     *             type: object
+     *             required: [email, password]
+     *             properties:
+     *               email: { type: string, format: email }
+     *               password: { type: string }
+     *     responses:
+     *       200: { description: OK }
+     *       401: { description: Invalid credentials }
+     */
+    const { email, password } = req.body;
+    const normalizedEmail = String(email || '')
+      .trim()
+      .toLowerCase();
+    const { rows } = await db.query(`SELECT ${USER_COLUMNS} FROM users WHERE LOWER(email) = $1`, [
+      normalizedEmail,
+    ]);
+
+    if (!rows.length || !(await bcrypt.compare(password, rows[0].password_hash))) {
+      // Record failed login attempt
+      await recordLoginAttempt({
+        email: normalizedEmail,
+        ip: req.ip,
+        userAgent: req.headers['user-agent'],
+        success: false,
+        failureReason: 'Invalid credentials',
+      });
+      return res.status(401).json({ error: 'Invalid credentials' });
+    }
+
+    const user = rows[0];
+
+    const enforceResult = await totpService.enforce2faCheck(user);
+    if (enforceResult.enforced) {
+      return res.status(403).json({ error: enforceResult.message });
+    }
+
+    if (user.totp_enabled) {
+      const fingerprint = totpService.generateFingerprint(req);
+      const trusted = await totpService.isDeviceTrusted(user.id, fingerprint);
+      if (trusted) {
+        // Skip 2FA for trusted device
+      } else {
+        return res.json({ requires_2fa: true });
+      }
+    }
+
+    const { accessToken } = generateTokens(user);
+    const { token: refreshToken, expiresAt } = await createRefreshToken(user.id);
+
+    // Get the refresh token ID for session tracking
+    const { rows: rtRows } = await db.query('SELECT id FROM refresh_tokens WHERE token_hash = $1', [
+      hashToken(refreshToken),
+    ]);
+    const refreshTokenId = rtRows[0]?.id;
+
+    // Create user session
+    if (refreshTokenId) {
+      await createUserSession(user.id, refreshTokenId, req);
+    }
+
+    // Check for login anomalies and record attempt
+    await checkLoginAnomalies(user.id, user.email, req);
+    await recordLoginAttempt({
+      userId: user.id,
+      email: normalizedEmail,
+      ip: req.ip,
+      userAgent: req.headers['user-agent'],
+      success: true,
+    });
+
+    setRefreshTokenCookie(res, refreshToken, expiresAt);
+    setAccessTokenCookie(res, accessToken);
+
+    res.json({
+      token: accessToken,
+      user: {
+        id: user.id,
+        email: user.email,
+        name: user.name,
+        wallet_public_key: user.wallet_public_key,
+        wallet_type: user.wallet_type || 'custodial',
+        role: user.role,
+        kyc_status: user.kyc_status,
+        kyc_completed_at: user.kyc_completed_at,
+        kyc_required_for_campaigns: isKycRequiredForCampaigns(),
+      },
+    });
+  })
+);
+
+router.post(
+  '/2fa/challenge',
+  totpChallengeLimiter,
+  totpChallengeEmailLimiter,
+  validateRequest,
+  asyncHandler(async (req, res) => {
+    const { email, password, code } = req.body;
+    if (!email || !password || !code) {
+      return res.status(400).json({ error: 'Email, password, and code are required' });
+    }
+    const normalizedEmail = String(email || '')
+      .trim()
+      .toLowerCase();
+    const { rows } = await db.query(`SELECT ${USER_COLUMNS} FROM users WHERE LOWER(email) = $1`, [
+      normalizedEmail,
+    ]);
+
+    if (!rows.length || !(await bcrypt.compare(password, rows[0].password_hash))) {
+      return res.status(401).json({ error: 'Invalid credentials' });
+    }
+
+    const user = rows[0];
+    if (!user.totp_enabled) {
+      return res.status(400).json({ error: '2FA is not enabled for this account' });
+    }
+
+    if (user.totp_locked_until && new Date(user.totp_locked_until) > new Date()) {
+      logger.warn('TOTP challenge blocked: account locked', {
+        event: 'totp_locked',
+        userId: user.id,
+        ip: req.ip,
+      });
+      return res.status(423).json({ error: 'Too many failed 2FA attempts. Try again later.' });
+    }
+
+    let codeValid = false;
+
+    if (code.length === 6) {
+      codeValid = await verifyUserTotp(user, code);
+    } else if (user.backup_codes && user.backup_codes.length > 0) {
+      const result = await totpService.verifyBackupCode(user.backup_codes, code);
+      if (result.valid) {
+        codeValid = true;
+        await totpService.removeBackupCode(user.id, user.backup_codes, result.index);
+      }
+    }
+
+    if (!codeValid) {
+      const failedAttempts = (user.totp_failed_attempts || 0) + 1;
+      const lockingOut = failedAttempts >= TOTP_MAX_CONSECUTIVE_FAILURES;
+      await db.query(
+        'UPDATE users SET totp_failed_attempts = $1, totp_locked_until = $2 WHERE id = $3',
+        [
+          lockingOut ? 0 : failedAttempts,
+          lockingOut ? new Date(Date.now() + TOTP_LOCKOUT_MS) : null,
+          user.id,
+        ]
+      );
+      await totpService.logAuditEvent(user.id, 'totp_challenge_failed', req, {
+        consecutiveFailures: failedAttempts,
+        lockedOut: lockingOut,
+      });
+      logger.warn('Failed 2FA attempt', {
+        event: 'totp_failed_attempt',
+        userId: user.id,
+        ip: req.ip,
+        consecutiveFailures: failedAttempts,
+        lockedOut: lockingOut,
+      });
+      return res.status(401).json({ error: 'Invalid 2FA code' });
+    }
+
+    if (user.totp_failed_attempts) {
+      await db.query(
+        'UPDATE users SET totp_failed_attempts = 0, totp_locked_until = NULL WHERE id = $1',
+        [user.id]
+      );
+    }
+
     const fingerprint = totpService.generateFingerprint(req);
-    const trusted = await totpService.isDeviceTrusted(user.id, fingerprint);
-    if (trusted) {
-      // Skip 2FA for trusted device
-    } else {
-      return res.json({ requires_2fa: true });
+    const wasBackupCode = code.length !== 6;
+    await totpService.logAuditEvent(user.id, 'totp_challenge_success', req, {
+      method: wasBackupCode ? 'backup_code' : 'totp',
+    });
+
+    const { accessToken } = generateTokens(user);
+    const { token: refreshToken, expiresAt } = await createRefreshToken(user.id);
+
+    setRefreshTokenCookie(res, refreshToken, expiresAt);
+    setAccessTokenCookie(res, accessToken);
+
+    res.json({
+      token: accessToken,
+      device_trusted: await totpService.isDeviceTrusted(user.id, fingerprint),
+      user: {
+        id: user.id,
+        email: user.email,
+        name: user.name,
+        wallet_public_key: user.wallet_public_key,
+        wallet_type: user.wallet_type || 'custodial',
+        role: user.role,
+        kyc_status: user.kyc_status,
+        kyc_completed_at: user.kyc_completed_at,
+        kyc_required_for_campaigns: isKycRequiredForCampaigns(),
+      },
+    });
+  })
+);
+
+router.post(
+  '/2fa/setup',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const { rows } = await db.query(`SELECT ${USER_COLUMNS} FROM users WHERE id = $1`, [
+      req.user.userId,
+    ]);
+    const user = rows[0];
+
+    if (user.role !== 'admin' && user.role !== 'creator') {
+      return res
+        .status(403)
+        .json({ error: '2FA is only available for creator and admin accounts' });
     }
-  }
-
-  const { accessToken } = generateTokens(user);
-  const { token: refreshToken, expiresAt } = await createRefreshToken(user.id);
-
-  // Get the refresh token ID for session tracking
-  const { rows: rtRows } = await db.query(
-    'SELECT id FROM refresh_tokens WHERE token_hash = $1',
-    [hashToken(refreshToken)]
-  );
-  const refreshTokenId = rtRows[0]?.id;
-
-  // Create user session
-  if (refreshTokenId) {
-    await createUserSession(user.id, refreshTokenId, req);
-  }
-
-  // Check for login anomalies and record attempt
-  await checkLoginAnomalies(user.id, user.email, req);
-  await recordLoginAttempt({
-    userId: user.id,
-    email: normalizedEmail,
-    ip: req.ip,
-    userAgent: req.headers['user-agent'],
-    success: true,
-  });
-
-  setRefreshTokenCookie(res, refreshToken, expiresAt);
-  setAccessTokenCookie(res, accessToken);
-
-  res.json({
-    token: accessToken,
-    user: {
-      id: user.id,
-      email: user.email,
-      name: user.name,
-      wallet_public_key: user.wallet_public_key,
-      wallet_type: user.wallet_type || 'custodial',
-      role: user.role,
-      kyc_status: user.kyc_status,
-      kyc_completed_at: user.kyc_completed_at,
-      kyc_required_for_campaigns: isKycRequiredForCampaigns(),
-    },
-  });
-});
-
-router.post('/2fa/challenge', totpChallengeLimiter, totpChallengeEmailLimiter, validateRequest, async (req, res) => {
-  const { email, password, code } = req.body;
-  if (!email || !password || !code) {
-    return res.status(400).json({ error: 'Email, password, and code are required' });
-  }
-  const normalizedEmail = String(email || '').trim().toLowerCase();
-  const { rows } = await db.query('SELECT * FROM users WHERE LOWER(email) = $1', [normalizedEmail]);
-
-  if (!rows.length || !(await bcrypt.compare(password, rows[0].password_hash))) {
-    return res.status(401).json({ error: 'Invalid credentials' });
-  }
-
-  const user = rows[0];
-  if (!user.totp_enabled) {
-    return res.status(400).json({ error: '2FA is not enabled for this account' });
-  }
-
-  if (user.totp_locked_until && new Date(user.totp_locked_until) > new Date()) {
-    logger.warn('TOTP challenge blocked: account locked', {
-      event: 'totp_locked',
-      userId: user.id,
-      ip: req.ip,
-    });
-    return res.status(423).json({ error: 'Too many failed 2FA attempts. Try again later.' });
-  }
-
-  let codeValid = false;
-
-  if (code.length === 6) {
-    codeValid = totpService.verifyTotp(user.totp_secret, code);
-  } else if (user.backup_codes && user.backup_codes.length > 0) {
-    const result = await totpService.verifyBackupCode(user.backup_codes, code);
-    if (result.valid) {
-      codeValid = true;
-      await totpService.removeBackupCode(user.id, user.backup_codes, result.index);
+    if (user.totp_enabled) {
+      return res.status(400).json({ error: '2FA is already enabled' });
     }
-  }
 
-  if (!codeValid) {
-    const failedAttempts = (user.totp_failed_attempts || 0) + 1;
-    const lockingOut = failedAttempts >= TOTP_MAX_CONSECUTIVE_FAILURES;
-    await db.query(
-      'UPDATE users SET totp_failed_attempts = $1, totp_locked_until = $2 WHERE id = $3',
-      [
-        lockingOut ? 0 : failedAttempts,
-        lockingOut ? new Date(Date.now() + TOTP_LOCKOUT_MS) : null,
-        user.id,
-      ]
-    );
-    await totpService.logAuditEvent(user.id, 'totp_challenge_failed', req, {
-      consecutiveFailures: failedAttempts,
-      lockedOut: lockingOut,
-    });
-    logger.warn('Failed 2FA attempt', {
-      event: 'totp_failed_attempt',
-      userId: user.id,
-      ip: req.ip,
-      consecutiveFailures: failedAttempts,
-      lockedOut: lockingOut,
-    });
-    return res.status(401).json({ error: 'Invalid 2FA code' });
-  }
+    const secret = totpService.generateSecret();
+    const otpauth = totpService.buildOtpauthUri(user.email, secret);
+    const qrCodeDataUrl = await totpService.generateQrCode(otpauth);
 
-  if (user.totp_failed_attempts) {
+    const encryptedSecret = await encryptTotpSecret(secret, user.id);
+    await db.query('UPDATE users SET totp_secret = $1 WHERE id = $2', [encryptedSecret, user.id]);
+    await totpService.logAuditEvent(user.id, 'totp_setup_initiated', req);
+
+    res.json({
+      secret,
+      qrCodeDataUrl,
+    });
+  })
+);
+
+router.post(
+  '/2fa/verify',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const { code } = req.body;
+    if (!code) {
+      return res.status(400).json({ error: 'Code is required' });
+    }
+
+    const { rows } = await db.query(`SELECT ${USER_COLUMNS} FROM users WHERE id = $1`, [
+      req.user.userId,
+    ]);
+    const user = rows[0];
+
+    if (!user.totp_secret) {
+      return res.status(400).json({ error: '2FA setup not initiated' });
+    }
+
+    const isValid = await verifyUserTotp(user, code);
+    if (!isValid) {
+      return res.status(401).json({ error: 'Invalid 2FA code' });
+    }
+
+    const { raw: rawBackupCodes, hashed: hashedBackupCodes } =
+      await totpService.generateBackupCodes();
+
+    await db.query('UPDATE users SET totp_enabled = true, backup_codes = $1 WHERE id = $2', [
+      hashedBackupCodes,
+      user.id,
+    ]);
+    await totpService.logAuditEvent(user.id, 'totp_enabled', req);
+
+    res.json({
+      message: '2FA enabled successfully',
+      backupCodes: rawBackupCodes,
+    });
+  })
+);
+
+router.post(
+  '/2fa/disable',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const { code } = req.body;
+    if (!code) {
+      return res.status(400).json({ error: 'Current 2FA code is required to disable' });
+    }
+
+    const { rows } = await db.query(`SELECT ${USER_COLUMNS} FROM users WHERE id = $1`, [
+      req.user.userId,
+    ]);
+    const user = rows[0];
+
+    if (!user.totp_enabled) {
+      return res.status(400).json({ error: '2FA is not enabled' });
+    }
+
+    let codeValid = false;
+    if (code.length === 6) {
+      codeValid = await verifyUserTotp(user, code);
+    } else if (user.backup_codes && user.backup_codes.length > 0) {
+      const result = await totpService.verifyBackupCode(user.backup_codes, code);
+      if (result.valid) {
+        codeValid = true;
+        await totpService.removeBackupCode(user.id, user.backup_codes, result.index);
+      }
+    }
+
+    if (!codeValid) {
+      return res.status(401).json({ error: 'Invalid 2FA code' });
+    }
+
     await db.query(
-      'UPDATE users SET totp_failed_attempts = 0, totp_locked_until = NULL WHERE id = $1',
+      'UPDATE users SET totp_enabled = false, totp_secret = NULL, backup_codes = NULL WHERE id = $1',
       [user.id]
     );
-  }
+    await totpService.revokeAllDevices(user.id);
+    await totpService.logAuditEvent(user.id, 'totp_disabled', req);
 
-  const fingerprint = totpService.generateFingerprint(req);
-  const wasBackupCode = code.length !== 6;
-  await totpService.logAuditEvent(user.id, 'totp_challenge_success', req, {
-    method: wasBackupCode ? 'backup_code' : 'totp',
-  });
+    res.json({ message: '2FA disabled successfully' });
+  })
+);
 
-  const { accessToken } = generateTokens(user);
-  const { token: refreshToken, expiresAt } = await createRefreshToken(user.id);
+router.get(
+  '/2fa/backup-codes',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const { rows } = await db.query(`SELECT ${USER_COLUMNS} FROM users WHERE id = $1`, [
+      req.user.userId,
+    ]);
+    const user = rows[0];
 
-  setRefreshTokenCookie(res, refreshToken, expiresAt);
-  setAccessTokenCookie(res, accessToken);
-
-  res.json({
-    token: accessToken,
-    device_trusted: await totpService.isDeviceTrusted(user.id, fingerprint),
-    user: {
-      id: user.id,
-      email: user.email,
-      name: user.name,
-      wallet_public_key: user.wallet_public_key,
-      wallet_type: user.wallet_type || 'custodial',
-      role: user.role,
-      kyc_status: user.kyc_status,
-      kyc_completed_at: user.kyc_completed_at,
-      kyc_required_for_campaigns: isKycRequiredForCampaigns(),
-    },
-  });
-});
-
-router.post('/2fa/setup', requireAuth, async (req, res) => {
-  const { rows } = await db.query('SELECT * FROM users WHERE id = $1', [req.user.userId]);
-  const user = rows[0];
-
-  if (user.role !== 'admin' && user.role !== 'creator') {
-    return res.status(403).json({ error: '2FA is only available for creator and admin accounts' });
-  }
-  if (user.totp_enabled) {
-    return res.status(400).json({ error: '2FA is already enabled' });
-  }
-
-  const secret = totpService.generateSecret();
-  const otpauth = totpService.buildOtpauthUri(user.email, secret);
-  const qrCodeDataUrl = await totpService.generateQrCode(otpauth);
-
-  await db.query('UPDATE users SET totp_secret = $1 WHERE id = $2', [secret, user.id]);
-  await totpService.logAuditEvent(user.id, 'totp_setup_initiated', req);
-
-  res.json({
-    secret,
-    qrCodeDataUrl
-  });
-});
-
-router.post('/2fa/verify', requireAuth, async (req, res) => {
-  const { code } = req.body;
-  if (!code) {
-    return res.status(400).json({ error: 'Code is required' });
-  }
-
-  const { rows } = await db.query('SELECT * FROM users WHERE id = $1', [req.user.userId]);
-  const user = rows[0];
-
-  if (!user.totp_secret) {
-    return res.status(400).json({ error: '2FA setup not initiated' });
-  }
-
-  const isValid = totpService.verifyTotp(user.totp_secret, code);
-  if (!isValid) {
-    return res.status(401).json({ error: 'Invalid 2FA code' });
-  }
-
-  const { raw: rawBackupCodes, hashed: hashedBackupCodes } = await totpService.generateBackupCodes();
-
-  await db.query('UPDATE users SET totp_enabled = true, backup_codes = $1 WHERE id = $2', [hashedBackupCodes, user.id]);
-  await totpService.logAuditEvent(user.id, 'totp_enabled', req);
-
-  res.json({
-    message: '2FA enabled successfully',
-    backupCodes: rawBackupCodes
-  });
-});
-
-router.post('/2fa/disable', requireAuth, async (req, res) => {
-  const { code } = req.body;
-  if (!code) {
-    return res.status(400).json({ error: 'Current 2FA code is required to disable' });
-  }
-
-  const { rows } = await db.query('SELECT * FROM users WHERE id = $1', [req.user.userId]);
-  const user = rows[0];
-
-  if (!user.totp_enabled) {
-    return res.status(400).json({ error: '2FA is not enabled' });
-  }
-
-  let codeValid = false;
-  if (code.length === 6) {
-    codeValid = totpService.verifyTotp(user.totp_secret, code);
-  } else if (user.backup_codes && user.backup_codes.length > 0) {
-    const result = await totpService.verifyBackupCode(user.backup_codes, code);
-    if (result.valid) {
-      codeValid = true;
-      await totpService.removeBackupCode(user.id, user.backup_codes, result.index);
+    if (!user.totp_enabled) {
+      return res.status(400).json({ error: '2FA is not enabled' });
     }
-  }
 
-  if (!codeValid) {
-    return res.status(401).json({ error: 'Invalid 2FA code' });
-  }
+    const { raw, hashed } = await totpService.generateBackupCodes();
+    await db.query('UPDATE users SET backup_codes = $1 WHERE id = $2', [hashed, user.id]);
+    await totpService.logAuditEvent(user.id, 'backup_codes_regenerated', req);
 
-  await db.query(
-    'UPDATE users SET totp_enabled = false, totp_secret = NULL, backup_codes = NULL WHERE id = $1',
-    [user.id]
-  );
-  await totpService.revokeAllDevices(user.id);
-  await totpService.logAuditEvent(user.id, 'totp_disabled', req);
+    res.json({ backupCodes: raw });
+  })
+);
 
-  res.json({ message: '2FA disabled successfully' });
-});
+router.post(
+  '/2fa/trust-device',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const { code } = req.body;
+    if (!code) {
+      return res.status(400).json({ error: '2FA code is required to trust device' });
+    }
 
-router.get('/2fa/backup-codes', requireAuth, async (req, res) => {
-  const { rows } = await db.query('SELECT * FROM users WHERE id = $1', [req.user.userId]);
-  const user = rows[0];
+    const { rows } = await db.query(`SELECT ${USER_COLUMNS} FROM users WHERE id = $1`, [
+      req.user.userId,
+    ]);
+    const user = rows[0];
 
-  if (!user.totp_enabled) {
-    return res.status(400).json({ error: '2FA is not enabled' });
-  }
+    if (!user.totp_enabled) {
+      return res.status(400).json({ error: '2FA is not enabled' });
+    }
 
-  const { raw, hashed } = await totpService.generateBackupCodes();
-  await db.query('UPDATE users SET backup_codes = $1 WHERE id = $2', [hashed, user.id]);
-  await totpService.logAuditEvent(user.id, 'backup_codes_regenerated', req);
+    const isValid = await verifyUserTotp(user, code);
+    if (!isValid) {
+      return res.status(401).json({ error: 'Invalid 2FA code' });
+    }
 
-  res.json({ backupCodes: raw });
-});
+    const fingerprint = totpService.generateFingerprint(req);
+    await totpService.trustDevice(user.id, fingerprint, req);
+    await totpService.logAuditEvent(user.id, 'device_trusted', req);
 
-router.post('/2fa/trust-device', requireAuth, async (req, res) => {
-  const { code } = req.body;
-  if (!code) {
-    return res.status(400).json({ error: '2FA code is required to trust device' });
-  }
+    res.json({ message: 'Device trusted successfully' });
+  })
+);
 
-  const { rows } = await db.query('SELECT * FROM users WHERE id = $1', [req.user.userId]);
-  const user = rows[0];
+router.get(
+  '/2fa/devices',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const { rows } = await db.query(`SELECT ${USER_COLUMNS} FROM users WHERE id = $1`, [
+      req.user.userId,
+    ]);
+    const user = rows[0];
 
-  if (!user.totp_enabled) {
-    return res.status(400).json({ error: '2FA is not enabled' });
-  }
+    if (!user.totp_enabled) {
+      return res.status(400).json({ error: '2FA is not enabled' });
+    }
 
-  const isValid = totpService.verifyTotp(user.totp_secret, code);
-  if (!isValid) {
-    return res.status(401).json({ error: 'Invalid 2FA code' });
-  }
+    const devices = await totpService.getUserDevices(user.id);
+    res.json({ devices });
+  })
+);
 
-  const fingerprint = totpService.generateFingerprint(req);
-  await totpService.trustDevice(user.id, fingerprint, req);
-  await totpService.logAuditEvent(user.id, 'device_trusted', req);
+router.delete(
+  '/2fa/devices/:deviceId',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const { rows } = await db.query(`SELECT ${USER_COLUMNS} FROM users WHERE id = $1`, [
+      req.user.userId,
+    ]);
+    const user = rows[0];
 
-  res.json({ message: 'Device trusted successfully' });
-});
+    if (!user.totp_enabled) {
+      return res.status(400).json({ error: '2FA is not enabled' });
+    }
 
-router.get('/2fa/devices', requireAuth, async (req, res) => {
-  const { rows } = await db.query('SELECT * FROM users WHERE id = $1', [req.user.userId]);
-  const user = rows[0];
+    const removed = await totpService.revokeDevice(user.id, parseInt(req.params.deviceId, 10));
+    if (!removed) {
+      return res.status(404).json({ error: 'Device not found' });
+    }
 
-  if (!user.totp_enabled) {
-    return res.status(400).json({ error: '2FA is not enabled' });
-  }
+    await totpService.logAuditEvent(user.id, 'device_revoked', req, {
+      deviceId: parseInt(req.params.deviceId, 10),
+    });
 
-  const devices = await totpService.getUserDevices(user.id);
-  res.json({ devices });
-});
+    res.json({ message: 'Device removed' });
+  })
+);
 
-router.delete('/2fa/devices/:deviceId', requireAuth, async (req, res) => {
-  const { rows } = await db.query('SELECT * FROM users WHERE id = $1', [req.user.userId]);
-  const user = rows[0];
+router.get(
+  '/2fa/audit-log',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const { rows } = await db.query(`SELECT ${USER_COLUMNS} FROM users WHERE id = $1`, [
+      req.user.userId,
+    ]);
+    const user = rows[0];
 
-  if (!user.totp_enabled) {
-    return res.status(400).json({ error: '2FA is not enabled' });
-  }
+    if (!user.totp_enabled && user.role !== 'admin') {
+      return res.status(403).json({ error: '2FA is not enabled' });
+    }
 
-  const removed = await totpService.revokeDevice(user.id, parseInt(req.params.deviceId, 10));
-  if (!removed) {
-    return res.status(404).json({ error: 'Device not found' });
-  }
-
-  await totpService.logAuditEvent(user.id, 'device_revoked', req, {
-    deviceId: parseInt(req.params.deviceId, 10),
-  });
-
-  res.json({ message: 'Device removed' });
-});
-
-router.get('/2fa/audit-log', requireAuth, async (req, res) => {
-  const { rows } = await db.query('SELECT * FROM users WHERE id = $1', [req.user.userId]);
-  const user = rows[0];
-
-  if (!user.totp_enabled && user.role !== 'admin') {
-    return res.status(403).json({ error: '2FA is not enabled' });
-  }
-
-  const limit = Math.min(parseInt(req.query.limit, 10) || 50, 200);
-  const { rows: events } = await db.query(
-    `SELECT id, event_type, ip_address, user_agent, metadata, created_at
+    const limit = Math.min(parseInt(req.query.limit, 10) || 50, 200);
+    const { rows: events } = await db.query(
+      `SELECT id, event_type, ip_address, user_agent, metadata, created_at
      FROM security_audit_log
      WHERE user_id = $1
      ORDER BY created_at DESC
      LIMIT $2`,
-    [user.id, limit]
-  );
+      [user.id, limit]
+    );
 
-  res.json({ events });
-});
+    res.json({ events });
+  })
+);
 
-router.post('/refresh', async (req, res) => {
-  const token = req.cookies?.[REFRESH_TOKEN_COOKIE_NAME];
-  if (!token) {
-    return res.status(401).json({ error: 'No refresh token provided' });
-  }
+router.post(
+  '/refresh',
+  asyncHandler(async (req, res) => {
+    const token = req.cookies?.[REFRESH_TOKEN_COOKIE_NAME];
+    if (!token) {
+      return res.status(401).json({ error: 'No refresh token provided' });
+    }
 
-  const user = await validateRefreshToken(token);
-  if (!user) {
-    return res.status(401).json({ error: 'Invalid or expired refresh token' });
-  }
+    const user = await validateRefreshToken(token);
+    if (!user) {
+      return res.status(401).json({ error: 'Invalid or expired refresh token' });
+    }
 
-  const { accessToken } = generateTokens(user);
-  const { token: newRefreshToken, expiresAt } = await rotateRefreshToken(token, user.id);
+    const { accessToken } = generateTokens(user);
+    const { token: newRefreshToken, expiresAt } = await rotateRefreshToken(token, user.id);
 
-  setRefreshTokenCookie(res, newRefreshToken, expiresAt);
-  setAccessTokenCookie(res, accessToken);
+    setRefreshTokenCookie(res, newRefreshToken, expiresAt);
+    setAccessTokenCookie(res, accessToken);
 
-  res.json({
-    user: {
-      id: user.id,
-      email: user.email,
-      name: user.name,
-      wallet_public_key: user.wallet_public_key,
-      wallet_type: user.wallet_type || 'custodial',
-      role: user.role,
-      kyc_status: user.kyc_status,
-      kyc_completed_at: user.kyc_completed_at,
-      kyc_required_for_campaigns: isKycRequiredForCampaigns(),
-    },
-  });
-});
+    res.json({
+      user: {
+        id: user.id,
+        email: user.email,
+        name: user.name,
+        wallet_public_key: user.wallet_public_key,
+        wallet_type: user.wallet_type || 'custodial',
+        role: user.role,
+        kyc_status: user.kyc_status,
+        kyc_completed_at: user.kyc_completed_at,
+        kyc_required_for_campaigns: isKycRequiredForCampaigns(),
+      },
+    });
+  })
+);
 
-router.post('/logout', async (req, res) => {
-  const token = req.cookies?.[REFRESH_TOKEN_COOKIE_NAME];
-  if (token) {
-    await revokeRefreshToken(token);
-  }
-  clearRefreshTokenCookie(res);
-  clearAccessTokenCookie(res);
-  // Clear CSRF cookie on logout
-  res.clearCookie('cp_csrf', { path: '/' });
-  res.json({ ok: true });
-});
+router.post(
+  '/logout',
+  asyncHandler(async (req, res) => {
+    const token = req.cookies?.[REFRESH_TOKEN_COOKIE_NAME];
+    if (token) {
+      await revokeRefreshToken(token);
+    }
+    clearRefreshTokenCookie(res);
+    clearAccessTokenCookie(res);
+    // Clear CSRF cookie on logout
+    res.clearCookie('cp_csrf', { path: '/' });
+    res.json({ ok: true });
+  })
+);
 
 router.post(
   '/forgot-password',
   loginLimiter,
   forgotPasswordValidation,
   validateRequestAsError,
-  async (req, res) => {
+  asyncHandler(async (req, res) => {
     const normalizedEmail = req.body.email.trim().toLowerCase();
 
-    const { rows } = await db.query(
-      'SELECT id, email FROM users WHERE LOWER(email) = $1',
-      [normalizedEmail]
-    );
+    const { rows } = await db.query('SELECT id, email FROM users WHERE LOWER(email) = $1', [
+      normalizedEmail,
+    ]);
 
     if (rows.length) {
       const user = rows[0];
@@ -919,7 +1054,7 @@ router.post(
     }
 
     res.json({ message: FORGOT_PASSWORD_MESSAGE });
-  }
+  })
 );
 
 router.post(
@@ -927,7 +1062,7 @@ router.post(
   loginLimiter,
   resetPasswordValidation,
   validateRequestAsError,
-  async (req, res) => {
+  asyncHandler(async (req, res) => {
     const { token, password } = req.body;
     const tokenHash = hashToken(token);
 
@@ -946,25 +1081,39 @@ router.post(
       });
     }
 
-    const resetToken = rows[0];
     const passwordHash = await bcrypt.hash(password, 10);
 
-    await db.query('UPDATE users SET password_hash = $1 WHERE id = $2', [
-      passwordHash,
-      resetToken.user_id,
-    ]);
-    await db.query(
-      'UPDATE password_reset_tokens SET used_at = NOW() WHERE id = $1',
-      [resetToken.id]
-    );
-    await db.query(
-      `UPDATE refresh_tokens SET revoked_at = NOW()
-       WHERE user_id = $1 AND revoked_at IS NULL`,
-      [resetToken.user_id]
-    );
+    const reset = await withTransaction(async client => {
+      // Claim the token before changing the password, and recheck expiry at the claim.
+      const { rows: claimed } = await client.query(
+        `UPDATE password_reset_tokens SET used_at = NOW()
+         WHERE id = $1 AND used_at IS NULL AND expires_at > NOW()
+         RETURNING user_id`,
+        [rows[0].id]
+      );
+      if (!claimed.length) return false;
+
+      const userId = claimed[0].user_id;
+      await client.query('UPDATE users SET password_hash = $1 WHERE id = $2', [
+        passwordHash,
+        userId,
+      ]);
+      await client.query(
+        `UPDATE refresh_tokens SET revoked_at = NOW()
+         WHERE user_id = $1 AND revoked_at IS NULL`,
+        [userId]
+      );
+      return true;
+    }, db);
+
+    if (!reset) {
+      return res.status(400).json({
+        error: 'Invalid or expired reset link. Please request a new one.',
+      });
+    }
 
     res.json({ message: 'Password reset successfully' });
-  }
+  })
 );
 
 router.get('/csrf-token', (req, res) => {
@@ -974,31 +1123,39 @@ router.get('/csrf-token', (req, res) => {
   res.json({ csrfToken: token });
 });
 
-router.post('/kyc/start', requireAuth, asyncHandler(async (req, res) => {
-  try {
-    const result = await startKycForUser(req.user.userId);
-    if (result.status === 'verified') {
-      return res.json(result);
+router.post(
+  '/kyc/start',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    try {
+      const result = await startKycForUser(req.user.userId);
+      if (result.status === 'verified') {
+        return res.json(result);
+      }
+      res.status(201).json(result);
+    } catch (err) {
+      if (err.statusCode === 404) {
+        return res.status(404).json({ error: err.message });
+      }
+      res.status(502).json({ error: err.message || 'Could not start identity verification' });
     }
-    res.status(201).json(result);
-  } catch (err) {
-    if (err.statusCode === 404) {
-      return res.status(404).json({ error: err.message });
-    }
-    res.status(502).json({ error: err.message || 'Could not start identity verification' });
-  }
-}));
+  })
+);
 
-router.get('/kyc/status', requireAuth, asyncHandler(async (req, res) => {
-  try {
-    const status = await getKycStatusForUser(req.user.userId);
-    res.json(status);
-  } catch (err) {
-    if (err.statusCode === 404) {
-      return res.status(404).json({ error: err.message });
+router.get(
+  '/kyc/status',
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    try {
+      const status = await getKycStatusForUser(req.user.userId);
+      res.json(status);
+    } catch (err) {
+      if (err.statusCode === 404) {
+        return res.status(404).json({ error: err.message });
+      }
+      throw err;
     }
-    throw err;
-  }
-}));
+  })
+);
 
 module.exports = router;

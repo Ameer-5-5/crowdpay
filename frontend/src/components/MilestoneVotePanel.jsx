@@ -157,15 +157,20 @@ export default function MilestoneVotePanel({ milestones }) {
               />
 
               {error && (
-                <div className="alert alert--error" style={{ marginTop: '0.65rem', fontSize: '0.82rem' }}>
+                <div
+                  className="alert alert--error"
+                  style={{ marginTop: '0.65rem', fontSize: '0.82rem' }}
+                >
                   {error}
                 </div>
               )}
 
-              <div style={{ display: 'flex', gap: '0.5rem', marginTop: '0.75rem', flexWrap: 'wrap' }}>
+              <div
+                style={{ display: 'flex', gap: '0.5rem', marginTop: '0.75rem', flexWrap: 'wrap' }}
+              >
                 <button
                   type="button"
-                  disabled={busy}
+                  disabled={busy || !!currentVote}
                   onClick={() => submitVote(milestone.id, 'approve')}
                   style={{ ...buttonBase, background: 'var(--color-success, #15803d)' }}
                 >
@@ -173,7 +178,7 @@ export default function MilestoneVotePanel({ milestones }) {
                 </button>
                 <button
                   type="button"
-                  disabled={busy}
+                  disabled={busy || !!currentVote}
                   onClick={() => submitVote(milestone.id, 'reject')}
                   style={{ ...buttonBase, background: 'var(--color-error, #b91c1c)' }}
                 >

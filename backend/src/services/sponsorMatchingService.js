@@ -1,9 +1,44 @@
 const db = require('../config/database');
 const logger = require('../config/logger');
+const { toStroops, fromStroops, STROOPS_PER_UNIT } = require('../utils/stroops');
+
+const AMOUNT_PRECISION = 7;
+
+function roundAmount(value) {
+  const stroops = toStroops(value, { allowZero: true });
+  return Number(fromStroops(stroops));
+}
+
+function roundPercent(value) {
+  return parseFloat(Number(value).toFixed(2));
+}
+
+/**
+ * Thrown when a sponsor already holds an active matching pledge for a campaign.
+ * The unique index added in 20260930_sponsor_matching_hardening.sql makes this
+ * deterministic even under concurrent requests, so the API can answer with a
+ * stable 409 instead of racing on a read-then-insert check.
+ */
+class DuplicateMatchingPledgeError extends Error {
+  constructor() {
+    super('Sponsor already has an active matching pledge for this campaign');
+    this.name = 'DuplicateMatchingPledgeError';
+    this.code = 'DUPLICATE_MATCHING_PLEDGE';
+  }
+}
+
+function isDuplicatePledgeViolation(err) {
+  return (
+    err &&
+    err.code === '23505' &&
+    typeof err.constraint === 'string' &&
+    err.constraint.includes('campaign_matches_active_sponsor')
+  );
+}
 
 /**
  * Create a sponsor matching pledge for a campaign.
- * 
+ *
  * @param {Object} params - Parameters
  * @param {string} params.campaignId - Campaign UUID
  * @param {string} params.sponsorUserId - Sponsor user UUID
@@ -31,26 +66,36 @@ async function createMatchingPledge({
   }
 
   const runner = client || db;
-  
-  // Check if sponsor already has an active pledge for this campaign
+
+  // Fast path: reject an obvious duplicate before touching the unique index so
+  // callers without a transaction still get a clean error.
   const { rows: existing } = await runner.query(
     `SELECT id FROM campaign_matches 
      WHERE campaign_id = $1 AND sponsor_user_id = $2 AND status = 'active'`,
     [campaignId, sponsorUserId]
   );
-  
+
   if (existing.length > 0) {
-    throw new Error('Sponsor already has an active matching pledge for this campaign');
+    throw new DuplicateMatchingPledgeError();
   }
 
-  const { rows } = await runner.query(
-    `INSERT INTO campaign_matches 
-       (campaign_id, sponsor_user_id, match_ratio, pledge_amount, matched_amount, status)
-     VALUES ($1, $2, $3, $4, 0, 'active')
-     RETURNING id, campaign_id, sponsor_user_id, match_ratio, pledge_amount, 
-               matched_amount, status, created_at`,
-    [campaignId, sponsorUserId, matchRatio, pledgeAmount]
-  );
+  let rows;
+  try {
+    ({ rows } = await runner.query(
+      `INSERT INTO campaign_matches 
+         (campaign_id, sponsor_user_id, match_ratio, pledge_amount, matched_amount, status)
+       VALUES ($1, $2, $3, $4, 0, 'active')
+       RETURNING id, campaign_id, sponsor_user_id, match_ratio, pledge_amount, 
+                 matched_amount, status, created_at`,
+      [campaignId, sponsorUserId, matchRatio, pledgeAmount]
+    ));
+  } catch (err) {
+    // Lost the race against a concurrent pledge from the same sponsor.
+    if (isDuplicatePledgeViolation(err)) {
+      throw new DuplicateMatchingPledgeError();
+    }
+    throw err;
+  }
 
   logger.info('Created sponsor matching pledge', {
     campaignId,
@@ -66,7 +111,15 @@ async function createMatchingPledge({
 /**
  * Process a contribution and apply matching funds if applicable.
  * Returns the amount matched (0 if no matching available).
- * 
+ *
+ * The active pool row is locked with `FOR UPDATE` so two contributions landing
+ * at the same time cannot both spend the same pool capacity, and the
+ * contribution is claimed exactly once (guarded by `match_amount = 0`) so a
+ * replayed/duplicated indexing pass cannot double-match or double-credit it.
+ *
+ * All monetary calculations use exact 64-bit integer stroop arithmetic (#1195)
+ * to avoid binary floating-point rounding drift.
+ *
  * @param {Object} params - Parameters
  * @param {string} params.campaignId - Campaign UUID
  * @param {string} params.contributionId - Contribution UUID
@@ -81,23 +134,35 @@ async function processContributionMatch({
   client,
 }) {
   const runner = client || db;
-  
+
   if (!campaignId || !contributionId || !contributionAmount) {
     throw new Error('campaignId, contributionId, and contributionAmount are required');
   }
 
-  const amount = parseFloat(contributionAmount);
-  if (isNaN(amount) || amount <= 0) {
+  const rawNum = Number(contributionAmount);
+  if (isNaN(rawNum) || rawNum <= 0) {
     throw new Error('contributionAmount must be a positive number');
   }
 
-  // Find active matching pools for this campaign and select first available
+  // Normalize amount to supported 7 decimal places for stroop conversion
+  const normalizedContrib = rawNum.toFixed(AMOUNT_PRECISION);
+  const contribStroops = toStroops(normalizedContrib);
+  if (contribStroops <= 0n) {
+    throw new Error('contributionAmount must be a positive number');
+  }
+
+  // Lock the oldest pool that still has capacity. Pools that are already
+  // exhausted are skipped here as well as at write time so stale `active`
+  // status rows cannot silently absorb a contribution.
   const { rows: matches } = await runner.query(
     `SELECT id, match_ratio, pledge_amount, matched_amount 
      FROM campaign_matches 
-     WHERE campaign_id = $1 AND status = 'active'
-     ORDER BY created_at ASC
-     LIMIT 1`,
+     WHERE campaign_id = $1 
+       AND status = 'active' 
+       AND matched_amount < pledge_amount
+     ORDER BY created_at ASC, id ASC
+     LIMIT 1
+     FOR UPDATE`,
     [campaignId]
   );
 
@@ -107,18 +172,48 @@ async function processContributionMatch({
   }
 
   const match = matches[0];
-  
-  // Calculate matched amount based on ratio
-  const calculatedMatch = parseFloat((amount * parseFloat(match.match_ratio)).toFixed(7));
-  
-  // Cap at remaining pool amount
-  const remainingPool = parseFloat((match.pledge_amount - match.matched_amount).toFixed(7));
-  const actualMatch = Math.min(calculatedMatch, remainingPool);
-  
-  // Determine if pool becomes exhausted
-  const newMatchedAmount = parseFloat((match.matched_amount + actualMatch).toFixed(7));
-  const isExhausted = newMatchedAmount >= match.pledge_amount;
-  
+
+  // Calculate matched amount using integer stroop arithmetic
+  const pledgeStroops = toStroops(match.pledge_amount, { allowZero: true });
+  const matchedStroops = toStroops(match.matched_amount, { allowZero: true });
+  const remainingStroops = pledgeStroops > matchedStroops ? pledgeStroops - matchedStroops : 0n;
+
+  const ratioStroops = toStroops(match.match_ratio);
+  const calculatedMatchStroops = (contribStroops * ratioStroops) / STROOPS_PER_UNIT;
+  const actualMatchStroops =
+    calculatedMatchStroops < remainingStroops ? calculatedMatchStroops : remainingStroops;
+
+  if (actualMatchStroops <= 0n) {
+    return 0;
+  }
+
+  const actualMatch = Number(fromStroops(actualMatchStroops));
+
+  // Claim this contribution for matching exactly once. A second call for the
+  // same contribution (retry, replayed transaction, concurrent indexer) is a
+  // no-op rather than a second spend.
+  const { rows: claimed } = await runner.query(
+    `UPDATE contributions 
+     SET match_amount = $1, campaign_match_id = $2
+     WHERE id = $3 AND COALESCE(match_amount, 0) = 0
+     RETURNING id`,
+    [actualMatch, match.id, contributionId]
+  );
+
+  if (!claimed.length) {
+    logger.info('Contribution already consumed matching funds; skipping', {
+      campaignId,
+      contributionId,
+      matchId: match.id,
+    });
+    return 0;
+  }
+
+  // Determine if pool becomes exhausted using integer stroop comparison
+  const newMatchedStroops = matchedStroops + actualMatchStroops;
+  const isExhausted = newMatchedStroops >= pledgeStroops;
+  const newMatchedAmount = Number(fromStroops(newMatchedStroops));
+
   // Update matching pool
   await runner.query(
     `UPDATE campaign_matches 
@@ -129,19 +224,25 @@ async function processContributionMatch({
     [newMatchedAmount, isExhausted ? 'exhausted' : 'active', match.id]
   );
 
-  // Link contribution to matching pool
+  // Sponsor funds are part of the campaign ledger: credit them in the same
+  // transaction as the contribution so the campaign total and the exhaustion
+  // threshold agree with the matching pool.
   await runner.query(
-    `UPDATE contributions 
-     SET match_amount = $1, campaign_match_id = $2
-     WHERE id = $3`,
-    [actualMatch, match.id, contributionId]
+    `UPDATE campaigns
+     SET raised_amount = raised_amount + $1,
+         status = CASE
+           WHEN raised_amount + $1 >= target_amount THEN 'funded'
+           ELSE status
+         END
+     WHERE id = $2 AND deleted_at IS NULL`,
+    [actualMatch, campaignId]
   );
 
   logger.info('Processed contribution matching', {
     campaignId,
     contributionId,
     matchId: match.id,
-    contributionAmount: amount,
+    contributionAmount: Number(fromStroops(contribStroops)),
     matchRatio: match.match_ratio,
     matchedAmount: actualMatch,
     poolExhausted: isExhausted,
@@ -152,7 +253,12 @@ async function processContributionMatch({
 
 /**
  * Get all matching pledges and aggregated progress for a campaign.
- * 
+ *
+ * The response is served by a public endpoint, so it deliberately omits sponsor
+ * user IDs and any other internal identifiers.
+ *
+ * All monetary aggregations are calculated using integer stroops (#1195).
+ *
  * @param {string} campaignId - Campaign UUID
  * @param {Object} [params] - Options
  * @param {Object} [params.client] - Optional transaction client
@@ -160,7 +266,7 @@ async function processContributionMatch({
  */
 async function getCampaignMatchProgress(campaignId, { client } = {}) {
   const runner = client || db;
-  
+
   const { rows } = await runner.query(
     `SELECT 
        cm.id,
@@ -182,42 +288,62 @@ async function getCampaignMatchProgress(campaignId, { client } = {}) {
     [campaignId]
   );
 
-  // Calculate aggregates
-  const totalPledged = rows.reduce((sum, row) => sum + parseFloat(row.pledge_amount), 0);
-  const totalMatched = rows.reduce((sum, row) => sum + parseFloat(row.matched_amount), 0);
+  // Calculate aggregates using exact integer stroop arithmetic
+  const totalPledgedStroops = rows.reduce(
+    (sum, row) => sum + toStroops(row.pledge_amount, { allowZero: true }),
+    0n
+  );
+  const totalMatchedStroops = rows.reduce(
+    (sum, row) => sum + toStroops(row.matched_amount, { allowZero: true }),
+    0n
+  );
+  const remainingPoolStroops =
+    totalPledgedStroops > totalMatchedStroops ? totalPledgedStroops - totalMatchedStroops : 0n;
+
   const activeMatches = rows.filter(r => r.status === 'active');
   const exhaustedMatches = rows.filter(r => r.status === 'exhausted');
 
   return {
     campaignId,
-    matches: rows.map(r => ({
-      id: r.id,
-      sponsorUserId: r.sponsor_user_id,
-      sponsorName: r.sponsor_name,
-      matchRatio: parseFloat(r.match_ratio),
-      pledgeAmount: parseFloat(r.pledge_amount),
-      matchedAmount: parseFloat(r.matched_amount),
-      remainingAmount: Math.max(0, parseFloat(r.pledge_amount) - parseFloat(r.matched_amount)),
-      status: r.status,
-      contributionCount: parseInt(r.contribution_count, 10),
-      totalContributed: parseFloat(r.total_contributed),
-      createdAt: r.created_at,
-    })),
-    totalPledged: parseFloat(totalPledged.toFixed(7)),
-    totalMatched: parseFloat(totalMatched.toFixed(7)),
-    remainingPoolAmount: Math.max(0, parseFloat((totalPledged - totalMatched).toFixed(7))),
+    matches: rows.map(r => {
+      const pStroops = toStroops(r.pledge_amount, { allowZero: true });
+      const mStroops = toStroops(r.matched_amount, { allowZero: true });
+      const rStroops = pStroops > mStroops ? pStroops - mStroops : 0n;
+      const cStroops = toStroops(r.total_contributed || 0, { allowZero: true });
+      return {
+        id: r.id,
+        sponsorName: r.sponsor_name,
+        matchRatio: Number(fromStroops(toStroops(r.match_ratio))),
+        pledgeAmount: Number(fromStroops(pStroops)),
+        matchedAmount: Number(fromStroops(mStroops)),
+        remainingAmount: Number(fromStroops(rStroops)),
+        status: r.status,
+        contributionCount: parseInt(r.contribution_count, 10),
+        totalContributed: Number(fromStroops(cStroops)),
+        createdAt: r.created_at,
+      };
+    }),
+    totalPledged: Number(fromStroops(totalPledgedStroops)),
+    totalMatched: Number(fromStroops(totalMatchedStroops)),
+    remainingPoolAmount: Number(fromStroops(remainingPoolStroops)),
     activePoolCount: activeMatches.length,
     exhaustedPoolCount: exhaustedMatches.length,
-    percentageUsed: totalPledged > 0 
-      ? parseFloat(((totalMatched / totalPledged) * 100).toFixed(2))
-      : 0,
+    percentageUsed:
+      totalPledgedStroops > 0n
+        ? Number(
+            (
+              (totalMatchedStroops * 10000n + totalPledgedStroops / 2n) /
+              totalPledgedStroops
+            ).toString()
+          ) / 100
+        : 0,
   };
 }
 
 /**
  * Mark a matching pool as completed (campaign ended).
  * Sponsor can reclaim unmatched funds.
- * 
+ *
  * @param {string} matchId - Match UUID
  * @param {Object} [params] - Options
  * @param {Object} [params.client] - Optional transaction client
@@ -225,7 +351,7 @@ async function getCampaignMatchProgress(campaignId, { client } = {}) {
  */
 async function completeMatchingPledge(matchId, { client } = {}) {
   const runner = client || db;
-  
+
   const { rows } = await runner.query(
     `UPDATE campaign_matches 
      SET status = 'completed', updated_at = NOW()
@@ -239,7 +365,10 @@ async function completeMatchingPledge(matchId, { client } = {}) {
   }
 
   const match = rows[0];
-  const unclaimedAmount = parseFloat(match.pledge_amount) - parseFloat(match.matched_amount);
+  const pStroops = toStroops(match.pledge_amount, { allowZero: true });
+  const mStroops = toStroops(match.matched_amount, { allowZero: true });
+  const unclaimedStroops = pStroops > mStroops ? pStroops - mStroops : 0n;
+  const unclaimedAmount = Number(fromStroops(unclaimedStroops));
 
   logger.info('Completed matching pledge', {
     matchId,
@@ -253,7 +382,7 @@ async function completeMatchingPledge(matchId, { client } = {}) {
 
 /**
  * Get matching pledges for a specific sponsor (across all campaigns).
- * 
+ *
  * @param {string} sponsorUserId - User UUID
  * @param {Object} [params] - Options
  * @param {Object} [params.client] - Optional transaction client
@@ -261,7 +390,7 @@ async function completeMatchingPledge(matchId, { client } = {}) {
  */
 async function getSponsorMatchingPledges(sponsorUserId, { client } = {}) {
   const runner = client || db;
-  
+
   const { rows } = await runner.query(
     `SELECT 
        cm.*,
@@ -276,21 +405,26 @@ async function getSponsorMatchingPledges(sponsorUserId, { client } = {}) {
     [sponsorUserId]
   );
 
-  return rows.map(r => ({
-    id: r.id,
-    campaignId: r.campaign_id,
-    campaignTitle: r.campaign_title,
-    campaignStatus: r.campaign_status,
-    sponsorUserId: r.sponsor_user_id,
-    sponsorName: r.sponsor_name,
-    matchRatio: parseFloat(r.match_ratio),
-    pledgeAmount: parseFloat(r.pledge_amount),
-    matchedAmount: parseFloat(r.matched_amount),
-    remainingAmount: Math.max(0, parseFloat(r.pledge_amount) - parseFloat(r.matched_amount)),
-    status: r.status,
-    contractId: r.contract_id,
-    createdAt: r.created_at,
-  }));
+  return rows.map(r => {
+    const pStroops = toStroops(r.pledge_amount, { allowZero: true });
+    const mStroops = toStroops(r.matched_amount, { allowZero: true });
+    const rStroops = pStroops > mStroops ? pStroops - mStroops : 0n;
+    return {
+      id: r.id,
+      campaignId: r.campaign_id,
+      campaignTitle: r.campaign_title,
+      campaignStatus: r.campaign_status,
+      sponsorUserId: r.sponsor_user_id,
+      sponsorName: r.sponsor_name,
+      matchRatio: Number(fromStroops(toStroops(r.match_ratio))),
+      pledgeAmount: Number(fromStroops(pStroops)),
+      matchedAmount: Number(fromStroops(mStroops)),
+      remainingAmount: Number(fromStroops(rStroops)),
+      status: r.status,
+      contractId: r.contract_id,
+      createdAt: r.created_at,
+    };
+  });
 }
 
 module.exports = {
@@ -299,4 +433,5 @@ module.exports = {
   getCampaignMatchProgress,
   completeMatchingPledge,
   getSponsorMatchingPledges,
+  DuplicateMatchingPledgeError,
 };

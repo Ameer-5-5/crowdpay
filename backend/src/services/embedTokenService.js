@@ -16,6 +16,19 @@ const logger = require('../config/logger');
 
 const TOKEN_PREFIX_LENGTH = 12;
 
+const EMBED_TOKEN_COLUMNS = [
+  'id',
+  'user_id',
+  'label',
+  'token_hash',
+  'token_prefix',
+  'default_topic',
+  'default_asset',
+  'last_used_at',
+  'created_at',
+  'revoked_at',
+].join(', ');
+
 function generateRawEmbedToken() {
   return `cped_${crypto.randomBytes(24).toString('hex')}`;
 }
@@ -54,7 +67,14 @@ async function createEmbedToken(userId, { label, defaultTopic, defaultAsset } = 
     `INSERT INTO embed_tokens (user_id, label, token_hash, token_prefix, default_topic, default_asset)
      VALUES ($1, $2, $3, $4, $5, $6)
      RETURNING *`,
-    [userId, label || 'Discovery widget', tokenHash, tokenPrefix, defaultTopic || null, defaultAsset || null]
+    [
+      userId,
+      label || 'Discovery widget',
+      tokenHash,
+      tokenPrefix,
+      defaultTopic || null,
+      defaultAsset || null,
+    ]
   );
 
   return { ...mapTokenRow(rows[0]), token: rawToken };
@@ -62,7 +82,7 @@ async function createEmbedToken(userId, { label, defaultTopic, defaultAsset } = 
 
 async function listEmbedTokensForUser(userId) {
   const { rows } = await db.query(
-    `SELECT * FROM embed_tokens WHERE user_id = $1 ORDER BY created_at DESC`,
+    `SELECT ${EMBED_TOKEN_COLUMNS} FROM embed_tokens WHERE user_id = $1 ORDER BY created_at DESC`,
     [userId]
   );
   return rows.map(mapTokenRow);
@@ -90,7 +110,7 @@ async function validateEmbedToken(rawToken) {
 
   const prefix = getTokenPrefix(rawToken);
   const { rows } = await db.query(
-    `SELECT * FROM embed_tokens WHERE token_prefix = $1 AND revoked_at IS NULL`,
+    `SELECT ${EMBED_TOKEN_COLUMNS} FROM embed_tokens WHERE token_prefix = $1 AND revoked_at IS NULL`,
     [prefix]
   );
 
@@ -98,9 +118,14 @@ async function validateEmbedToken(rawToken) {
     // eslint-disable-next-line no-await-in-loop
     const matches = await bcrypt.compare(rawToken, row.token_hash);
     if (matches) {
-      db.query(`UPDATE embed_tokens SET last_used_at = NOW() WHERE id = $1`, [row.id]).catch((err) => {
-        logger.warn('Failed to update embed token last_used_at', { error: err.message, id: row.id });
-      });
+      db.query(`UPDATE embed_tokens SET last_used_at = NOW() WHERE id = $1`, [row.id]).catch(
+        err => {
+          logger.warn('Failed to update embed token last_used_at', {
+            error: err.message,
+            id: row.id,
+          });
+        }
+      );
       return row;
     }
   }

@@ -17,7 +17,7 @@ const { SLIPPAGE_BPS } = require('../config/constants');
 const { toStroops, fromStroops, mulBpsCeil } = require('../utils/stroops');
 const { buildReferralMemo } = require('./referral');
 
-const CONTRACT_MODE_CROSS_ASSET_MESSAGE = (assetType) =>
+const CONTRACT_MODE_CROSS_ASSET_MESSAGE = assetType =>
   `Cross-asset contributions aren't supported for this campaign's contract-backed treasury yet — please contribute in ${assetType} directly.`;
 
 function buildContributionMemo(campaignId) {
@@ -74,7 +74,9 @@ async function buildContributionIntent({
       destAmount: amount,
     });
     if (!paths.length) {
-      const error = new Error(`No conversion path found for ${sendAsset} -> ${campaign.asset_type}`);
+      const error = new Error(
+        `No conversion path found for ${sendAsset} -> ${campaign.asset_type}`
+      );
       error.statusCode = 422;
       throw error;
     }
@@ -136,6 +138,8 @@ async function submitCustodialContribution({
   intentOverride,
   anchorMetadata,
   displayName,
+  attributionMode,
+  gift,
   referralCode,
   referralLinkCode,
   referralLinkId,
@@ -178,7 +182,20 @@ async function submitCustodialContribution({
 
   const metadata = {
     ...intent.flowMetadata,
-    platform_fee_amount: 0,
+    attribution_mode: attributionMode || 'public',
+    ...(gift
+      ? {
+          gift: {
+            recipient_name: gift.recipient_name,
+            recipient_email: gift.recipient_email,
+            message: gift.message || null,
+          },
+        }
+      : {}),
+    amount_stroops: amountStroops.toString(),
+    platform_fee_amount: platformFeeAmountClassic,
+    platform_fee_stroops: feeSplit ? feeSplit.feeStroops.toString() : '0',
+    campaign_net_amount: feeSplit ? feeSplit.campaignAmount : destinationAmount,
     ip_address: ipAddress || null,
     device_fingerprint: deviceFingerprint || null,
     tier_id: tierId || null,
@@ -186,7 +203,9 @@ async function submitCustodialContribution({
     contract_mode: contractMode,
     ...(contractMode ? { deposit_amount_stroops: amountStroops.toString() } : {}),
     ...(referralCode ? { referral_code: referralCode } : {}),
-    ...(referralLinkId ? { referral_link_id: referralLinkId, referral_link_code: referralLinkCode } : {}),
+    ...(referralLinkId
+      ? { referral_link_id: referralLinkId, referral_link_code: referralLinkCode }
+      : {}),
     ...(anchorMetadata
       ? {
           anchor: {
@@ -206,6 +225,7 @@ async function submitCustodialContribution({
   // a client timeout) reuses the existing row/result instead of paying twice.
   const pendingRow = await insertContributionPending(client, {
     idempotencyKey: idempotencyKey || null,
+    idempotencyActorId: userId || null,
     campaignId,
     userId,
     unsignedXdr: null,
@@ -233,7 +253,7 @@ async function submitCustodialContribution({
   const pendingRowId = pendingRow.id;
   let unsignedXdr = null;
   let signedXdr = null;
-  let platformFeeAmount = 0;
+  let platformFeeAmount = platformFeeAmountClassic;
   let txHash;
   let submittedMetadata = null;
 
@@ -260,7 +280,6 @@ async function submitCustodialContribution({
       feeSplit,
     });
   };
-  let retryCount = 0;
 
   try {
     if (contractMode) {
@@ -270,7 +289,7 @@ async function submitCustodialContribution({
       const depositResult = await withDecryptedWalletSecret(
         walletSecretEncrypted,
         { userId, walletPublicKey },
-        async (senderSecret) => {
+        async senderSecret => {
           await ensureCustodialAccountFundedAndTrusted({
             publicKey: walletPublicKey,
             secret: senderSecret,
@@ -288,7 +307,7 @@ async function submitCustodialContribution({
       const preparedTransaction = await withDecryptedWalletSecret(
         walletSecretEncrypted,
         { userId, walletPublicKey },
-        async (senderSecret) => {
+        async senderSecret => {
           await ensureCustodialAccountFundedAndTrusted({
             publicKey: walletPublicKey,
             secret: senderSecret,
@@ -325,7 +344,7 @@ async function submitCustodialContribution({
         const retried = await withDecryptedWalletSecret(
           walletSecretEncrypted,
           { userId, walletPublicKey },
-          async (senderSecret) => prepareClassic(senderSecret, freshSendMax)
+          async senderSecret => prepareClassic(senderSecret, freshSendMax)
         );
         unsignedXdr = retried.unsignedXdr;
         signedXdr = retried.signedXdr;
@@ -349,68 +368,6 @@ async function submitCustodialContribution({
         } catch (retryErr) {
           retryErr.statusCode = retryErr.statusCode || 502;
           throw retryErr;
-        }
-        // Slippage safety net (#688): if the strict-receive sendMax was too tight
-        // (DEX rate moved since the quote), re-quote once and retry before
-        // surfacing the failure to the contributor.
-        if (
-          intent.kind === 'path_payment_strict_receive' &&
-          retryCount === 0 &&
-          isPathPaymentOverSendMax(err)
-        ) {
-          const freshPaths = await getPathPaymentQuote({
-            sendAsset,
-            destAsset: campaign.asset_type,
-            destAmount: amount,
-          });
-          if (!freshPaths.length) {
-            err.statusCode = err.statusCode || 502;
-            throw err;
-          }
-          const freshBest = freshPaths[0];
-          const freshSendMax = (
-            parseFloat(freshBest.source_amount) *
-            (1 + SLIPPAGE_BPS / 10000)
-          ).toFixed(7);
-
-          const retried = await withDecryptedWalletSecret(
-            walletSecretEncrypted,
-            { userId, walletPublicKey },
-            async (senderSecret) =>
-              prepareSignedContributionPathPayment({
-                senderSecret,
-                destinationPublicKey: campaign.wallet_public_key,
-                sendAsset,
-                sendMax: freshSendMax,
-                destAmount: amount,
-                destAssetCode: campaign.asset_type,
-                memo: buildAttributionMemo(campaignId, referralLinkCode),
-              })
-          );
-
-          retryCount = 1;
-          unsignedXdr = retried.unsignedXdr;
-          signedXdr = retried.signedXdr;
-          // Reflect the re-quote in the stored metadata so diagnostics show the
-          // final route that actually moved funds.
-          intent.flowMetadata.send_max = freshSendMax;
-          intent.flowMetadata.max_send_amount = freshSendMax;
-          intent.flowMetadata.quoted_source_amount = freshBest.source_amount;
-          intent.flowMetadata.path_hops = freshBest.path;
-          intent.flowMetadata.effective_rate = String(
-            parseFloat(freshBest.source_amount) / parseFloat(amount)
-          );
-          intent.flowMetadata.retry_count = retryCount;
-
-          try {
-            txHash = await submitPreparedTransaction(signedXdr);
-          } catch (retryErr) {
-            retryErr.statusCode = retryErr.statusCode || 502;
-            throw retryErr;
-          }
-        } else {
-          err.statusCode = err.statusCode || 502;
-          throw err;
         }
       }
     }

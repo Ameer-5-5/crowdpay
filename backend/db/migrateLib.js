@@ -23,7 +23,10 @@ function validateMigrationFiles() {
 }
 
 function listAllMigrationFilenames() {
-  return fs.readdirSync(MIGRATIONS_DIR).filter((f) => !f.startsWith('.')).sort();
+  return fs
+    .readdirSync(MIGRATIONS_DIR)
+    .filter(f => !f.startsWith('.'))
+    .sort();
 }
 
 function sha256(str) {
@@ -65,10 +68,12 @@ async function ensureSchemaMigrationsTable(client) {
       file_hash TEXT
     )
   `);
-  // Backfill the hash column on databases created before hash tracking was added.
+  // Backfill columns on databases created before they existed: the runner
+  // selects applied_at, and file_hash tracks edited migrations.
   await client.query(
-    'ALTER TABLE schema_migrations ADD COLUMN IF NOT EXISTS file_hash TEXT'
+    'ALTER TABLE schema_migrations ADD COLUMN IF NOT EXISTS applied_at TIMESTAMPTZ DEFAULT NOW()'
   );
+  await client.query('ALTER TABLE schema_migrations ADD COLUMN IF NOT EXISTS file_hash TEXT');
 }
 
 async function loadApplied(client) {
@@ -78,9 +83,24 @@ async function loadApplied(client) {
   return rows;
 }
 
+const MIGRATION_ADVISORY_LOCK_KEY = 894721;
+
+async function acquireMigrationLock(client, lockKey = MIGRATION_ADVISORY_LOCK_KEY) {
+  await client.query('SELECT pg_advisory_lock($1)', [lockKey]);
+  return true;
+}
+
+async function releaseMigrationLock(client, lockKey = MIGRATION_ADVISORY_LOCK_KEY) {
+  const { rows } = await client.query('SELECT pg_advisory_unlock($1) AS unlocked', [lockKey]);
+  return rows && rows[0] ? rows[0].unlocked : true;
+}
+
 module.exports = {
   MIGRATIONS_DIR,
   DOWN_SUFFIX,
+  MIGRATION_ADVISORY_LOCK_KEY,
+  acquireMigrationLock,
+  releaseMigrationLock,
   isUpMigration,
   sha256,
   listUpMigrationFilenames,

@@ -4,6 +4,9 @@ const { Keypair } = require('@stellar/stellar-sdk');
 const db = require('../config/database');
 
 const ENVELOPE_PREFIX = 'cpws:v1:';
+const TOTP_ENVELOPE_PREFIX = 'cpts:v1:';
+const WALLET_SECRET_KIND = 'wallet-secret-envelope';
+const TOTP_SECRET_KIND = 'totp-secret-envelope';
 const LOCAL_PROVIDER = 'local';
 const AWS_KMS_PROVIDER = 'aws-kms';
 
@@ -60,24 +63,40 @@ function b64ToBuffer(value) {
   return Buffer.from(String(value), 'base64');
 }
 
-function encodeEnvelope(payload) {
-  return `${ENVELOPE_PREFIX}${Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url')}`;
+function encodeEnvelope(payload, prefix = ENVELOPE_PREFIX) {
+  return `${prefix}${Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url')}`;
 }
 
 function parseEnvelope(value) {
-  if (typeof value !== 'string' || !value.startsWith(ENVELOPE_PREFIX)) return null;
-  const encoded = value.slice(ENVELOPE_PREFIX.length);
+  if (typeof value !== 'string') return null;
+  const prefix = value.startsWith(ENVELOPE_PREFIX)
+    ? ENVELOPE_PREFIX
+    : value.startsWith(TOTP_ENVELOPE_PREFIX)
+      ? TOTP_ENVELOPE_PREFIX
+      : null;
+  if (!prefix) return null;
+
+  const encoded = value.slice(prefix.length);
   const decoded = Buffer.from(encoded, 'base64url').toString('utf8');
   const payload = JSON.parse(decoded);
-  if (!payload || payload.kind !== 'wallet-secret-envelope' || payload.v !== 1) {
-    throw new Error('Unsupported wallet secret envelope');
+  const expectedKind = prefix === ENVELOPE_PREFIX ? WALLET_SECRET_KIND : TOTP_SECRET_KIND;
+  if (!payload || payload.kind !== expectedKind || payload.v !== 1) {
+    throw new Error('Unsupported secret envelope');
   }
   return payload;
 }
 
 function isEncryptedWalletSecret(value) {
   try {
-    return Boolean(parseEnvelope(value));
+    return parseEnvelope(value)?.kind === WALLET_SECRET_KIND;
+  } catch (_err) {
+    return false;
+  }
+}
+
+function isEncryptedTotpSecret(value) {
+  try {
+    return parseEnvelope(value)?.kind === TOTP_SECRET_KIND;
   } catch (_err) {
     return false;
   }
@@ -119,7 +138,7 @@ function decryptAesGcm({ ciphertext, key, iv, aad, tag }) {
   return Buffer.concat([decipher.update(ciphertext), decipher.final()]);
 }
 
-function localEnvelopeEncrypt(secretBuffer, context) {
+function localEnvelopeEncrypt(secretBuffer, context, kind = WALLET_SECRET_KIND) {
   const aad = Buffer.from(JSON.stringify(context), 'utf8');
   const dataKey = crypto.randomBytes(32);
   const wrapped = encryptAesGcm({
@@ -136,7 +155,7 @@ function localEnvelopeEncrypt(secretBuffer, context) {
 
   return {
     v: 1,
-    kind: 'wallet-secret-envelope',
+    kind,
     provider: LOCAL_PROVIDER,
     algorithm: 'aes-256-gcm',
     context,
@@ -178,7 +197,9 @@ function getAwsCredentials() {
   const sessionToken = process.env.AWS_SESSION_TOKEN;
 
   if (!accessKeyId || !secretAccessKey) {
-    throw new Error('AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY are required for WALLET_SECRET_PROVIDER=aws-kms');
+    throw new Error(
+      'AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY are required for WALLET_SECRET_PROVIDER=aws-kms'
+    );
   }
 
   return { accessKeyId, secretAccessKey, sessionToken };
@@ -204,7 +225,9 @@ function toAmzDate(now = new Date()) {
 }
 
 function getAwsKmsHost() {
-  return process.env.WALLET_SECRET_KMS_ENDPOINT_HOST || `kms.${process.env.AWS_REGION}.amazonaws.com`;
+  return (
+    process.env.WALLET_SECRET_KMS_ENDPOINT_HOST || `kms.${process.env.AWS_REGION}.amazonaws.com`
+  );
 }
 
 function getAwsKmsPath() {
@@ -215,7 +238,9 @@ function buildAwsHeaders(target, body) {
   const region = process.env.AWS_REGION;
   const keyId = process.env.WALLET_SECRET_KMS_KEY_ID;
   if (!region || !keyId) {
-    throw new Error('AWS_REGION and WALLET_SECRET_KMS_KEY_ID are required for WALLET_SECRET_PROVIDER=aws-kms');
+    throw new Error(
+      'AWS_REGION and WALLET_SECRET_KMS_KEY_ID are required for WALLET_SECRET_PROVIDER=aws-kms'
+    );
   }
 
   const host = getAwsKmsHost();
@@ -236,18 +261,13 @@ function buildAwsHeaders(target, body) {
 
   const sortedHeaderNames = Object.keys(headers).sort();
   const canonicalHeaders = sortedHeaderNames
-    .map((name) => `${name}:${String(headers[name]).trim()}\n`)
+    .map(name => `${name}:${String(headers[name]).trim()}\n`)
     .join('');
   const signedHeaders = sortedHeaderNames.join(';');
   const payloadHash = sha256Hex(body);
-  const canonicalRequest = [
-    'POST',
-    path,
-    '',
-    canonicalHeaders,
-    signedHeaders,
-    payloadHash,
-  ].join('\n');
+  const canonicalRequest = ['POST', path, '', canonicalHeaders, signedHeaders, payloadHash].join(
+    '\n'
+  );
 
   const credentialScope = `${dateStamp}/${region}/kms/aws4_request`;
   const stringToSign = [
@@ -283,9 +303,9 @@ function kmsRequest(target, payload) {
           'content-length': Buffer.byteLength(body),
         },
       },
-      (res) => {
+      res => {
         const chunks = [];
-        res.on('data', (chunk) => chunks.push(chunk));
+        res.on('data', chunk => chunks.push(chunk));
         res.on('end', () => {
           const responseBody = Buffer.concat(chunks).toString('utf8');
           let parsed;
@@ -299,7 +319,8 @@ function kmsRequest(target, payload) {
             return resolve(parsed);
           }
 
-          const errorMessage = parsed.message || parsed.Message || parsed.__type || `status ${res.statusCode}`;
+          const errorMessage =
+            parsed.message || parsed.Message || parsed.__type || `status ${res.statusCode}`;
           return reject(new Error(`KMS request failed: ${errorMessage}`));
         });
       }
@@ -311,7 +332,7 @@ function kmsRequest(target, payload) {
   });
 }
 
-async function awsKmsEnvelopeEncrypt(secretBuffer, context) {
+async function awsKmsEnvelopeEncrypt(secretBuffer, context, kind = WALLET_SECRET_KIND) {
   const dataKeyResponse = await kmsRequest('TrentService.GenerateDataKey', {
     KeyId: process.env.WALLET_SECRET_KMS_KEY_ID,
     KeySpec: 'AES_256',
@@ -329,7 +350,7 @@ async function awsKmsEnvelopeEncrypt(secretBuffer, context) {
 
     return {
       v: 1,
-      kind: 'wallet-secret-envelope',
+      kind,
       provider: AWS_KMS_PROVIDER,
       algorithm: 'aes-256-gcm',
       kms_key_id: dataKeyResponse.KeyId || process.env.WALLET_SECRET_KMS_KEY_ID,
@@ -380,7 +401,9 @@ function validateWalletSecretConfig() {
 
   if (provider === AWS_KMS_PROVIDER) {
     if (!process.env.AWS_REGION || !process.env.WALLET_SECRET_KMS_KEY_ID) {
-      throw new Error('AWS_REGION and WALLET_SECRET_KMS_KEY_ID are required for WALLET_SECRET_PROVIDER=aws-kms');
+      throw new Error(
+        'AWS_REGION and WALLET_SECRET_KMS_KEY_ID are required for WALLET_SECRET_PROVIDER=aws-kms'
+      );
     }
     getAwsCredentials();
     return;
@@ -389,10 +412,10 @@ function validateWalletSecretConfig() {
   throw new Error(`Unsupported WALLET_SECRET_PROVIDER: ${provider}`);
 }
 
-async function encryptWithProvider(secretBuffer, context) {
+async function encryptWithProvider(secretBuffer, context, kind = WALLET_SECRET_KIND) {
   const provider = getConfiguredProvider();
-  if (provider === LOCAL_PROVIDER) return localEnvelopeEncrypt(secretBuffer, context);
-  if (provider === AWS_KMS_PROVIDER) return awsKmsEnvelopeEncrypt(secretBuffer, context);
+  if (provider === LOCAL_PROVIDER) return localEnvelopeEncrypt(secretBuffer, context, kind);
+  if (provider === AWS_KMS_PROVIDER) return awsKmsEnvelopeEncrypt(secretBuffer, context, kind);
   throw new Error(`Unsupported WALLET_SECRET_PROVIDER: ${provider}`);
 }
 
@@ -416,13 +439,31 @@ async function encryptWalletSecret(secret, contextInput = {}) {
   }
 }
 
+async function encryptTotpSecret(secret, userId) {
+  validateWalletSecretConfig();
+  if (isEncryptedTotpSecret(secret)) return secret;
+
+  const secretBuffer = Buffer.from(String(secret), 'utf8');
+  try {
+    const context = {
+      app: 'crowdpay',
+      entity: 'user-totp-secret',
+      user_id: String(userId),
+    };
+    const envelope = await encryptWithProvider(secretBuffer, context, TOTP_SECRET_KIND);
+    return encodeEnvelope(envelope, TOTP_ENVELOPE_PREFIX);
+  } finally {
+    secretBuffer.fill(0);
+  }
+}
+
 async function decryptWalletSecretToBuffer(secret, contextInput = {}) {
   if (typeof secret !== 'string' || !secret) {
     throw new Error('Wallet secret is missing');
   }
 
   const envelope = parseEnvelope(secret);
-  if (!envelope) {
+  if (!envelope || envelope.kind !== WALLET_SECRET_KIND) {
     throw new Error('Wallet secret has invalid format: encrypted envelope required');
   }
 
@@ -436,8 +477,34 @@ async function decryptWalletSecretToBuffer(secret, contextInput = {}) {
     throw new Error('Wallet secret context mismatch');
   }
 
-  if (expectedContext.user_id && envelopeContext.user_id && envelopeContext.user_id !== expectedContext.user_id) {
+  if (
+    expectedContext.user_id &&
+    envelopeContext.user_id &&
+    envelopeContext.user_id !== expectedContext.user_id
+  ) {
     throw new Error('Wallet secret owner mismatch');
+  }
+
+  return decryptWithProvider(envelope);
+}
+
+async function decryptTotpSecretToBuffer(secret, userId) {
+  if (typeof secret !== 'string' || !secret) {
+    throw new Error('TOTP secret is missing');
+  }
+
+  const envelope = parseEnvelope(secret);
+  if (!envelope || envelope.kind !== TOTP_SECRET_KIND) {
+    throw new Error('TOTP secret has invalid format: encrypted envelope required');
+  }
+
+  const context = envelope.context || {};
+  if (
+    context.app !== 'crowdpay' ||
+    context.entity !== 'user-totp-secret' ||
+    context.user_id !== String(userId)
+  ) {
+    throw new Error('TOTP secret owner or purpose mismatch');
   }
 
   return decryptWithProvider(envelope);
@@ -445,6 +512,17 @@ async function decryptWalletSecretToBuffer(secret, contextInput = {}) {
 
 async function withDecryptedWalletSecret(secret, contextInput, fn) {
   const secretBuffer = await decryptWalletSecretToBuffer(secret, contextInput);
+  let plaintextSecret = secretBuffer.toString('utf8');
+  try {
+    return await fn(plaintextSecret);
+  } finally {
+    secretBuffer.fill(0);
+    plaintextSecret = null;
+  }
+}
+
+async function withDecryptedTotpSecret(secret, userId, fn) {
+  const secretBuffer = await decryptTotpSecretToBuffer(secret, userId);
   let plaintextSecret = secretBuffer.toString('utf8');
   try {
     return await fn(plaintextSecret);
@@ -480,10 +558,10 @@ async function rotateLegacyUserWalletSecrets({ runner = db, dryRun = false } = {
     });
 
     if (!dryRun) {
-      await runner.query(
-        'UPDATE users SET wallet_secret_encrypted = $1 WHERE id = $2',
-        [encryptedSecret, row.id]
-      );
+      await runner.query('UPDATE users SET wallet_secret_encrypted = $1 WHERE id = $2', [
+        encryptedSecret,
+        row.id,
+      ]);
     }
     rotated += 1;
   }
@@ -513,15 +591,82 @@ async function assertNoLegacyPlaintextUserWalletSecrets({ runner = db } = {}) {
   }
 }
 
+async function rotateLegacyUserTotpSecrets({ runner = db, dryRun = false } = {}) {
+  const { rows } = await runner.query(
+    'SELECT id, totp_secret FROM users WHERE totp_secret IS NOT NULL ORDER BY created_at ASC, id ASC'
+  );
+
+  let rotated = 0;
+  let alreadyEncrypted = 0;
+  let invalid = 0;
+
+  for (const row of rows) {
+    if (isEncryptedTotpSecret(row.totp_secret)) {
+      alreadyEncrypted += 1;
+      continue;
+    }
+
+    if (
+      typeof row.totp_secret !== 'string' ||
+      !row.totp_secret ||
+      row.totp_secret.startsWith(ENVELOPE_PREFIX) ||
+      row.totp_secret.startsWith(TOTP_ENVELOPE_PREFIX)
+    ) {
+      invalid += 1;
+      continue;
+    }
+
+    const encryptedSecret = await encryptTotpSecret(row.totp_secret, row.id);
+    if (!dryRun) {
+      await runner.query('UPDATE users SET totp_secret = $1 WHERE id = $2', [
+        encryptedSecret,
+        row.id,
+      ]);
+    }
+    rotated += 1;
+  }
+
+  return {
+    total: rows.length,
+    rotated,
+    alreadyEncrypted,
+    invalid,
+  };
+}
+
+async function countLegacyPlaintextUserTotpSecrets({ runner = db } = {}) {
+  const { rows } = await runner.query('SELECT totp_secret FROM users WHERE totp_secret IS NOT NULL');
+  return rows.reduce(
+    (count, row) => count + (isEncryptedTotpSecret(row.totp_secret) ? 0 : 1),
+    0
+  );
+}
+
+async function assertNoLegacyPlaintextUserTotpSecrets({ runner = db } = {}) {
+  const count = await countLegacyPlaintextUserTotpSecrets({ runner });
+  if (count > 0) {
+    throw new Error(
+      `Detected ${count} legacy plaintext TOTP secret(s); run npm run rotate-totp-secrets before starting the application`
+    );
+  }
+}
+
 module.exports = {
+  assertNoLegacyPlaintextUserTotpSecrets,
   assertNoLegacyPlaintextUserWalletSecrets,
+  countLegacyPlaintextUserTotpSecrets,
   countLegacyPlaintextUserWalletSecrets,
+  decryptTotpSecretToBuffer,
   decryptWalletSecretToBuffer,
+  encryptTotpSecret,
   encryptWalletSecret,
   getConfiguredProvider,
+  isEncryptedTotpSecret,
   isEncryptedWalletSecret,
   isLegacyPlaintextWalletSecret,
+  rotateLegacyUserTotpSecrets,
   rotateLegacyUserWalletSecrets,
   validateWalletSecretConfig,
+  withDecryptedTotpSecret,
   withDecryptedWalletSecret,
 };

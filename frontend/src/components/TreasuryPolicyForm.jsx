@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { api } from '../services/api';
+import { validateMonetaryInput, parseDecimal } from '../utils/decimal';
 
 /**
  * Policy configuration for a contract-mode campaign. Shown at creation time and
@@ -31,10 +32,27 @@ export default function TreasuryPolicyForm({ campaignId, initialPolicy = {}, onS
 
   async function submit(event) {
     event.preventDefault();
+    if (policy.requireAuditorForAbove !== undefined && policy.requireAuditorForAbove !== '') {
+      const check = validateMonetaryInput(policy.requireAuditorForAbove, {
+        fieldName: 'Auditor threshold',
+        allowZero: true,
+      });
+      if (!check.isValid) {
+        setError(check.error);
+        return;
+      }
+    }
     setSaving(true);
     setError('');
     try {
-      const result = await api.setTreasuryPolicy(campaignId, policy);
+      const payload = {
+        ...policy,
+        requireAuditorForAbove:
+          policy.requireAuditorForAbove !== undefined && policy.requireAuditorForAbove !== ''
+            ? parseDecimal(policy.requireAuditorForAbove, { allowZero: true })
+            : '0',
+      };
+      const result = await api.setTreasuryPolicy(campaignId, payload);
       setSaved(true);
       if (onSaved) onSaved(result);
     } catch (err) {
@@ -51,8 +69,8 @@ export default function TreasuryPolicyForm({ campaignId, initialPolicy = {}, onS
   return (
     <form onSubmit={submit} aria-label="Treasury policy">
       <p style={{ color: 'var(--color-text-muted)' }}>
-        These rules are enforced by the Soroban contract that holds the funds, not by CrowdPay.
-        Once the treasury is deployed they cannot be changed.
+        These rules are enforced by the Soroban contract that holds the funds, not by CrowdPay. Once
+        the treasury is deployed they cannot be changed.
       </p>
 
       <label htmlFor="minHoldDays">
@@ -110,8 +128,8 @@ export default function TreasuryPolicyForm({ campaignId, initialPolicy = {}, onS
         Refund contributors automatically if the goal is missed
       </label>
       <small style={{ color: 'var(--color-text-muted)' }}>
-        Anyone can trigger the refund once the deadline passes, so contributors are not dependent
-        on you or CrowdPay acting.
+        Anyone can trigger the refund once the deadline passes, so contributors are not dependent on
+        you or CrowdPay acting.
       </small>
 
       {error && <p style={{ color: 'var(--color-danger)' }}>{error}</p>}

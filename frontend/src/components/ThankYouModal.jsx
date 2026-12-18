@@ -1,4 +1,5 @@
-import { useState } from 'react';
+import { useState, useEffect, useRef } from 'react';
+import { useModalA11y } from '../hooks/useModalA11y';
 import { useTranslation } from 'react-i18next';
 import { api } from '../services/api';
 
@@ -9,9 +10,14 @@ export default function ThankYouModal({ campaignId, contribution, onClose, onSen
   const [message, setMessage] = useState('');
   const [sending, setSending] = useState(false);
   const [error, setError] = useState('');
+  const modalRef = useRef(null);
+  useModalA11y(modalRef, { onClose });
 
   const isBulk = !contribution;
   const charsLeft = MAX_CHARS - message.length;
+
+
+
 
   async function handleSubmit(e) {
     e.preventDefault();
@@ -36,18 +42,34 @@ export default function ThankYouModal({ campaignId, contribution, onClose, onSen
   }
 
   return (
-    <div style={styles.overlay} onClick={onClose}>
-      <div style={styles.modal} onClick={(e) => e.stopPropagation()}>
-        <h2 style={{ margin: '0 0 0.5rem', fontSize: '1.1rem' }}>
+    <div className="modal-overlay" style={styles.overlay} onClick={onClose} role="presentation">
+      <div
+        className="modal-shell"
+        ref={modalRef}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="thank-you-title"
+        style={styles.modal}
+        onClick={(e) => e.stopPropagation()}
+      >
+        <h2 id="thank-you-title" style={{ margin: '0 0 0.5rem', fontSize: '1.1rem' }}>
           {isBulk ? t('thankYou.bulkTitle') : t('thankYou.individualTitle')}
         </h2>
-        <p style={{ margin: '0 0 1rem', color: 'var(--color-text-secondary)', fontSize: '0.88rem' }}>
+        <p
+          style={{ margin: '0 0 1rem', color: 'var(--color-text-secondary)', fontSize: '0.88rem' }}
+        >
           {isBulk
             ? t('thankYou.bulkDescription')
-            : t('thankYou.individualDescription', { name: contribution.display_name || 'contributor' })}
+            : t('thankYou.individualDescription', {
+                name: contribution.display_name || 'contributor',
+              })}
         </p>
 
-        {error && <p className="alert alert--error" style={{ marginBottom: '0.75rem' }}>{error}</p>}
+        {error && (
+          <p className="alert alert--error" style={{ marginBottom: '0.75rem' }}>
+            {error}
+          </p>
+        )}
 
         <form onSubmit={handleSubmit}>
           <textarea
@@ -88,6 +110,7 @@ export default function ThankYouModal({ campaignId, contribution, onClose, onSen
                 type="button"
                 className="btn-secondary"
                 onClick={onClose}
+                data-modal-close="true"
                 style={{ fontSize: '0.85rem', padding: '0.4rem 1rem' }}
               >
                 {t('common.cancel')}

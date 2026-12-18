@@ -13,7 +13,14 @@
 const { describe, it, test, beforeEach, afterEach } = require('node:test');
 const assert = require('node:assert/strict');
 const proxyquire = require('proxyquire').noCallThru();
-const { Keypair, xdr, nativeToScVal, StrKey, Account } = require('@stellar/stellar-sdk');
+const {
+  Keypair,
+  xdr,
+  nativeToScVal,
+  scValToNative,
+  StrKey,
+  Account,
+} = require('@stellar/stellar-sdk');
 
 // ---------------------------------------------------------------------------
 // 1. Tests for the manual mock at services/__mocks__/sorobanService.js
@@ -39,10 +46,7 @@ describe('encodeMilestone (manual mock)', () => {
   });
 
   it('throws when milestone argument is falsy', () => {
-    assert.throws(
-      () => sorobanMock.encodeMilestone(null),
-      /title is required/i
-    );
+    assert.throws(() => sorobanMock.encodeMilestone(null), /title is required/i);
   });
 
   it('encodes a 100% single-milestone campaign (10000 bps)', () => {
@@ -87,48 +91,52 @@ describe('invokeContract (manual mock)', () => {
   it('throws when simulateFailure is enabled', async () => {
     __mock.simulateFailure(true);
     await assert.rejects(
-      () => sorobanMock.invokeContract({
-        contractId: 'CCONTRACT123456789012345678901234567890123456789012345',
-        method: 'release_funds',
-        args: [],
-        signerSecret: 'SCVMQUS5EMTHWBLJTE5XCSCMHB2ZOVKRR4ATVTRPUNRCOGKRENIL3LHR',
-      }),
+      () =>
+        sorobanMock.invokeContract({
+          contractId: 'CCONTRACT123456789012345678901234567890123456789012345',
+          method: 'release_funds',
+          args: [],
+          signerSecret: 'SCVMQUS5EMTHWBLJTE5XCSCMHB2ZOVKRR4ATVTRPUNRCOGKRENIL3LHR',
+        }),
       /simulated soroban contract failure/i
     );
   });
 
   it('throws when contractId is missing', async () => {
     await assert.rejects(
-      () => sorobanMock.invokeContract({
-        contractId: '',
-        method: 'register_campaign',
-        args: [],
-        signerSecret: 'SCVMQUS5EMTHWBLJTE5XCSCMHB2ZOVKRR4ATVTRPUNRCOGKRENIL3LHR',
-      }),
+      () =>
+        sorobanMock.invokeContract({
+          contractId: '',
+          method: 'register_campaign',
+          args: [],
+          signerSecret: 'SCVMQUS5EMTHWBLJTE5XCSCMHB2ZOVKRR4ATVTRPUNRCOGKRENIL3LHR',
+        }),
       /contractId is required/i
     );
   });
 
   it('throws when method is missing', async () => {
     await assert.rejects(
-      () => sorobanMock.invokeContract({
-        contractId: 'CCONTRACT123456789012345678901234567890123456789012345',
-        method: '',
-        args: [],
-        signerSecret: 'SCVMQUS5EMTHWBLJTE5XCSCMHB2ZOVKRR4ATVTRPUNRCOGKRENIL3LHR',
-      }),
+      () =>
+        sorobanMock.invokeContract({
+          contractId: 'CCONTRACT123456789012345678901234567890123456789012345',
+          method: '',
+          args: [],
+          signerSecret: 'SCVMQUS5EMTHWBLJTE5XCSCMHB2ZOVKRR4ATVTRPUNRCOGKRENIL3LHR',
+        }),
       /method is required/i
     );
   });
 
   it('throws when signerSecret is missing', async () => {
     await assert.rejects(
-      () => sorobanMock.invokeContract({
-        contractId: 'CCONTRACT123456789012345678901234567890123456789012345',
-        method: 'release_funds',
-        args: [],
-        signerSecret: '',
-      }),
+      () =>
+        sorobanMock.invokeContract({
+          contractId: 'CCONTRACT123456789012345678901234567890123456789012345',
+          method: 'release_funds',
+          args: [],
+          signerSecret: '',
+        }),
       /signerSecret is required/i
     );
   });
@@ -191,9 +199,9 @@ function createMockMetaXdr(returnValue) {
 
 function buildService(serverOverrides = {}) {
   const defaultServer = {
-    loadAccount: async (pk) => new Account(pk || TEST_PUBLIC, '1'),
+    loadAccount: async pk => new Account(pk || TEST_PUBLIC, '1'),
     simulateTransaction: async () => ({ result: null }),
-    prepareTransaction: (tx) => tx,
+    prepareTransaction: tx => tx,
     submitTransaction: async () => ({ status: 'SUCCESS' }),
   };
 
@@ -227,8 +235,54 @@ describe('sorobanService real implementation tests', () => {
     const m2 = service.encodeMilestone({ title: 'M2', release_percentage: '25.5' });
     assert.ok(m2);
 
-    const m3 = service.encodeMilestone({ title: 'M3' });
-    assert.ok(m3);
+    // Strict (#1198): a milestone with no percentage is an error, not 0 bps.
+    assert.throws(() => service.encodeMilestone({ title: 'M3' }), /no release percentage/);
+  });
+
+  test('encodeMilestone encodes release_bps exactly from the decimal percentage (#1198)', () => {
+    const service = buildService();
+    const bpsOf = m => Number(scValToNative(service.encodeMilestone(m)).release_bps);
+
+    assert.equal(bpsOf({ title: 'M', release_percentage: '25.5' }), 2550);
+    // Math.round(parseFloat('0.29') * 100) happens to work, but these drift:
+    // 57.01 * 100 = 5700.999999999999, 1.005 is not a whole bp at all.
+    assert.equal(bpsOf({ title: 'M', release_percentage: '57.0100' }), 5701);
+    assert.equal(bpsOf({ title: 'M', release_percentage: 0.29 }), 29);
+    assert.equal(bpsOf({ title: 'M', release_percentage_units: 3000 }), 3000);
+  });
+
+  test('milestoneReleaseBps prefers release_percentage over 10^4-scaled units', () => {
+    const { milestoneReleaseBps } = buildService();
+    // Shape produced by campaignPublishing / routes/campaigns (scale 10000).
+    const published = [
+      { title: 'A', release_percentage: '25.0000', release_percentage_units: 250000 },
+      { title: 'B', release_percentage: '75.0000', release_percentage_units: 750000 },
+    ];
+    const bps = published.map(milestoneReleaseBps);
+    assert.deepEqual(bps, [2500, 7500]);
+    assert.equal(
+      bps.reduce((a, b) => a + b, 0),
+      10000,
+      'contract requires exactly 10000'
+    );
+  });
+
+  test('milestoneReleaseBps rejects sub-basis-point and out-of-range values', () => {
+    const { milestoneReleaseBps } = buildService();
+    for (const m of [
+      { title: 'A', release_percentage: '33.3333' },
+      { title: 'A', release_percentage: '100.01' },
+      { title: 'A', release_percentage: 'abc' },
+      { title: 'A', release_percentage_units: 10001 },
+      { title: 'A', release_percentage_units: 12.5 },
+      { title: 'A' },
+    ]) {
+      assert.throws(
+        () => milestoneReleaseBps(m),
+        err => err.code === 'INVALID_PERCENTAGE' && /Milestone "A"/.test(err.message),
+        JSON.stringify(m)
+      );
+    }
   });
 
   test('mapMilestoneOnChainStatus maps numeric and object statuses', () => {
@@ -253,12 +307,13 @@ describe('sorobanService real implementation tests', () => {
       });
 
       await assert.rejects(
-        () => service.invokeContract({
-          contractId: TEST_CONTRACT_ID,
-          method: 'test_method',
-          args: [],
-          signerSecret: TEST_SECRET,
-        }),
+        () =>
+          service.invokeContract({
+            contractId: TEST_CONTRACT_ID,
+            method: 'test_method',
+            args: [],
+            signerSecret: TEST_SECRET,
+          }),
         /Transaction failed: FAILED/
       );
     });
@@ -274,12 +329,13 @@ describe('sorobanService real implementation tests', () => {
       });
 
       await assert.rejects(
-        () => service.invokeContract({
-          contractId: TEST_CONTRACT_ID,
-          method: 'test_method',
-          args: [],
-          signerSecret: TEST_SECRET,
-        }),
+        () =>
+          service.invokeContract({
+            contractId: TEST_CONTRACT_ID,
+            method: 'test_method',
+            args: [],
+            signerSecret: TEST_SECRET,
+          }),
         /Simulation failed/
       );
     });
@@ -314,11 +370,12 @@ describe('sorobanService real implementation tests', () => {
       });
 
       await assert.rejects(
-        () => service.invokeContractReadOnly({
-          contractId: TEST_CONTRACT_ID,
-          method: 'get_something',
-          args: [],
-        }),
+        () =>
+          service.invokeContractReadOnly({
+            contractId: TEST_CONTRACT_ID,
+            method: 'get_something',
+            args: [],
+          }),
         /Simulation failed/
       );
     });
@@ -355,11 +412,12 @@ describe('sorobanService real implementation tests', () => {
       });
 
       await assert.rejects(
-        () => service.invokeContractReadOnly({
-          contractId: TEST_CONTRACT_ID,
-          method: 'get_something',
-          args: [],
-        }),
+        () =>
+          service.invokeContractReadOnly({
+            contractId: TEST_CONTRACT_ID,
+            method: 'get_something',
+            args: [],
+          }),
         /Simulation returned error/
       );
     });
@@ -423,7 +481,7 @@ describe('sorobanService real implementation tests', () => {
 
     test('depositToEscrow surfaces a distinct tx hash per call (derived from the signed envelope)', async () => {
       const service = buildService({
-        loadAccount: async (pk) => new Account(pk || TEST_PUBLIC, '1'),
+        loadAccount: async pk => new Account(pk || TEST_PUBLIC, '1'),
         submitTransaction: async () => ({ status: 'SUCCESS' }),
       });
 
@@ -474,7 +532,11 @@ describe('sorobanService real implementation tests', () => {
       const returnScVal = nativeToScVal(7);
       const metaBase64 = createMockMetaXdr(returnScVal);
       const service = buildService({
-        submitTransaction: async () => ({ status: 'SUCCESS', hash: 'submitted-hash', resultMetaXdr: metaBase64 }),
+        submitTransaction: async () => ({
+          status: 'SUCCESS',
+          hash: 'submitted-hash',
+          resultMetaXdr: metaBase64,
+        }),
       });
 
       const unsignedXdr = await service.buildUnsignedContractCall({
@@ -504,11 +566,17 @@ describe('sorobanService real implementation tests', () => {
       const tx = TransactionBuilder.fromXDR(unsignedXdr, 'Test SDF Network ; September 2015');
       tx.sign(testKeypair);
 
-      await assert.rejects(() => service.submitSignedContractCall(tx.toXDR()), /Transaction failed: FAILED/);
+      await assert.rejects(
+        () => service.submitSignedContractCall(tx.toXDR()),
+        /Transaction failed: FAILED/
+      );
     });
 
     describe('validateSubmittedContractCallXdr (#802 — cross-wallet and tampered-args rejection)', () => {
-      async function buildSignedAndUnsigned(service, { method = 'vote', args = [], signer = testKeypair, sourcePublicKey = TEST_PUBLIC } = {}) {
+      async function buildSignedAndUnsigned(
+        service,
+        { method = 'vote', args = [], signer = testKeypair, sourcePublicKey = TEST_PUBLIC } = {}
+      ) {
         const unsignedXdr = await service.buildUnsignedContractCall({
           contractId: TEST_CONTRACT_ID,
           method,
@@ -531,7 +599,7 @@ describe('sorobanService real implementation tests', () => {
             unsignedXdr,
             expectedSourcePublicKey: TEST_PUBLIC,
           }),
-          true,
+          true
         );
       });
 
@@ -545,40 +613,56 @@ describe('sorobanService real implementation tests', () => {
         });
 
         assert.throws(
-          () => service.validateSubmittedContractCallXdr({
-            signedXdr,
-            unsignedXdr,
-            expectedSourcePublicKey: TEST_PUBLIC,
-          }),
-          /does not match the expected wallet/,
+          () =>
+            service.validateSubmittedContractCallXdr({
+              signedXdr,
+              unsignedXdr,
+              expectedSourcePublicKey: TEST_PUBLIC,
+            }),
+          /does not match the expected wallet/
         );
       });
 
       test('rejects a signed transaction whose operation args were tampered with after preparing', async () => {
         const service = buildService();
-        const { unsignedXdr } = await buildSignedAndUnsigned(service, { args: [nativeToScVal(false, { type: 'bool' })] });
+        const { unsignedXdr } = await buildSignedAndUnsigned(service, {
+          args: [nativeToScVal(false, { type: 'bool' })],
+        });
         // Build a DIFFERENT transaction (different args) but present it as satisfying the same prepare token.
-        const { signedXdr: tamperedSignedXdr } = await buildSignedAndUnsigned(service, { args: [nativeToScVal(true, { type: 'bool' })] });
+        const { signedXdr: tamperedSignedXdr } = await buildSignedAndUnsigned(service, {
+          args: [nativeToScVal(true, { type: 'bool' })],
+        });
 
         assert.throws(
-          () => service.validateSubmittedContractCallXdr({
-            signedXdr: tamperedSignedXdr,
-            unsignedXdr,
-            expectedSourcePublicKey: TEST_PUBLIC,
-          }),
-          /does not match the server-generated transaction/,
+          () =>
+            service.validateSubmittedContractCallXdr({
+              signedXdr: tamperedSignedXdr,
+              unsignedXdr,
+              expectedSourcePublicKey: TEST_PUBLIC,
+            }),
+          /does not match the server-generated transaction/
         );
       });
 
       test('rejects when signed_xdr or unsigned_xdr is missing', () => {
         const service = buildService();
         assert.throws(
-          () => service.validateSubmittedContractCallXdr({ signedXdr: null, unsignedXdr: 'x', expectedSourcePublicKey: TEST_PUBLIC }),
-          /signed_xdr is required/,
+          () =>
+            service.validateSubmittedContractCallXdr({
+              signedXdr: null,
+              unsignedXdr: 'x',
+              expectedSourcePublicKey: TEST_PUBLIC,
+            }),
+          /signed_xdr is required/
         );
         assert.throws(
-          () => service.validateSubmittedContractCallXdr({ signedXdr: 'x', unsignedXdr: null, expectedSourcePublicKey: TEST_PUBLIC }),
-          /unsigned_xdr is required/,
+          () =>
+            service.validateSubmittedContractCallXdr({
+              signedXdr: 'x',
+              unsignedXdr: null,
+              expectedSourcePublicKey: TEST_PUBLIC,
+            }),
+          /unsigned_xdr is required/
         );
       });
     });
@@ -590,14 +674,14 @@ describe('sorobanService real implementation tests', () => {
       process.env.SOROBAN_ENABLED = 'true';
       assert.equal(
         service.isContractDepositEligible({ escrow_contract_id: TEST_CONTRACT_ID }),
-        true,
+        true
       );
       assert.equal(service.isContractDepositEligible({ escrow_contract_id: null }), false);
 
       process.env.SOROBAN_ENABLED = 'false';
       assert.equal(
         service.isContractDepositEligible({ escrow_contract_id: TEST_CONTRACT_ID }),
-        false,
+        false
       );
 
       if (prevEnabled === undefined) delete process.env.SOROBAN_ENABLED;
@@ -665,8 +749,7 @@ describe('sorobanService real implementation tests', () => {
     });
   });
 
-
-const proxyquire = require('proxyquire').noCallThru();
+  const proxyquire = require('proxyquire').noCallThru();
 
   // WASM upload & contract creation tests
   describe('createContractFromWasmHash & uploadContractWasm', () => {
@@ -676,10 +759,11 @@ const proxyquire = require('proxyquire').noCallThru();
       });
 
       await assert.rejects(
-        () => service.createContractFromWasmHash({
-          wasmHash: TEST_WASM_HASH,
-          signerSecret: TEST_SECRET,
-        }),
+        () =>
+          service.createContractFromWasmHash({
+            wasmHash: TEST_WASM_HASH,
+            signerSecret: TEST_SECRET,
+          }),
         /Contract creation failed: FAILED/
       );
     });
@@ -696,10 +780,11 @@ const proxyquire = require('proxyquire').noCallThru();
       });
 
       await assert.rejects(
-        () => service.createContractFromWasmHash({
-          wasmHash: TEST_WASM_HASH,
-          signerSecret: TEST_SECRET,
-        }),
+        () =>
+          service.createContractFromWasmHash({
+            wasmHash: TEST_WASM_HASH,
+            signerSecret: TEST_SECRET,
+          }),
         /could not be parsed from metadata/
       );
     });
@@ -748,7 +833,10 @@ const proxyquire = require('proxyquire').noCallThru();
         }),
       });
 
-      const res = await service.uploadContractWasm(Buffer.from('0061736d01000000', 'hex'), TEST_SECRET);
+      const res = await service.uploadContractWasm(
+        Buffer.from('0061736d01000000', 'hex'),
+        TEST_SECRET
+      );
       assert.equal(res, 'wasm_hash_result');
     });
   });
@@ -817,17 +905,18 @@ const proxyquire = require('proxyquire').noCallThru();
       });
 
       await assert.rejects(
-        () => service.deployCampaignContracts({
-          creatorPublicKey: TEST_PUBLIC,
-          platformPublicKey: TEST_PUBLIC,
-          campaignId: '1001',
-          targetAmount: 1000,
-          deadlineUnix: 1800000000,
-          assetContractAddress: TEST_CONTRACT_ID,
-          platformFeeBps: 200,
-          milestones: [],
-          signerSecret: TEST_SECRET,
-        }),
+        () =>
+          service.deployCampaignContracts({
+            creatorPublicKey: TEST_PUBLIC,
+            platformPublicKey: TEST_PUBLIC,
+            campaignId: '1001',
+            targetAmount: 1000,
+            deadlineUnix: 1800000000,
+            assetContractAddress: TEST_CONTRACT_ID,
+            platformFeeBps: 200,
+            milestones: [],
+            signerSecret: TEST_SECRET,
+          }),
         /Soroban contract deployment failed/
       );
 
@@ -884,20 +973,22 @@ const proxyquire = require('proxyquire').noCallThru();
       });
 
       await assert.rejects(
-        () => failingService.releaseMilestone({
-          milestonesContractId: TEST_CONTRACT_ID,
-          milestoneIndex: 0,
-          signerSecret: TEST_SECRET,
-        }),
+        () =>
+          failingService.releaseMilestone({
+            milestonesContractId: TEST_CONTRACT_ID,
+            milestoneIndex: 0,
+            signerSecret: TEST_SECRET,
+          }),
         /On-chain milestone release failed/
       );
 
       await assert.rejects(
-        () => failingService.triggerRefund({
-          escrowContractId: TEST_CONTRACT_ID,
-          contributorAddress: TEST_PUBLIC,
-          signerSecret: TEST_SECRET,
-        }),
+        () =>
+          failingService.triggerRefund({
+            escrowContractId: TEST_CONTRACT_ID,
+            contributorAddress: TEST_PUBLIC,
+            signerSecret: TEST_SECRET,
+          }),
         /On-chain refund failed/
       );
     });
@@ -988,10 +1079,7 @@ const proxyquire = require('proxyquire').noCallThru();
     test('parses and maps milestones status array when milestonesContractId provided', async () => {
       process.env.PLATFORM_SECRET_KEY = TEST_SECRET;
 
-      const milestonesScVal = nativeToScVal([
-        { status: 0 },
-        { status: 2 },
-      ]);
+      const milestonesScVal = nativeToScVal([{ status: 0 }, { status: 2 }]);
       const metaBase64 = createMockMetaXdr(milestonesScVal);
 
       const service = buildService({

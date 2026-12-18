@@ -1,6 +1,8 @@
-import { useState } from 'react';
+import { useState, useEffect, useRef } from 'react';
+import { useModalA11y } from '../hooks/useModalA11y';
 import { api } from '../services/api';
 import { getNetwork, signTransaction } from '@stellar/freighter-api';
+import { validateMonetaryInput } from '../utils/decimal';
 
 const PERIOD_OPTIONS = [
   { months: 1, label: 'Monthly' },
@@ -24,39 +26,81 @@ function firstPaymentDate(periodMonths) {
   return formatDate(Date.now() + periodMonths * PERIOD_DAYS * 24 * 60 * 60 * 1000);
 }
 
-function ConfirmLockModal({ amountPerPeriod, asset, periodMonths, totalPeriods, totalCommitment, submitting, error, onConfirm, onClose }) {
+function ConfirmLockModal({
+  amountPerPeriod,
+  asset,
+  periodMonths,
+  totalPeriods,
+  totalCommitment,
+  submitting,
+  error,
+  onConfirm,
+  onClose,
+}) {
   const periodLabel = PERIOD_OPTIONS.find((p) => p.months === periodMonths)?.label.toLowerCase();
+  const modalRef = useRef(null);
+  useModalA11y(modalRef, { onClose });
+
+
+
 
   return (
-    <div style={styles.overlay} onClick={onClose}>
+    <div className="modal-overlay" style={styles.overlay} onClick={onClose} role="presentation">
       <div
+        className="modal-shell"
+        ref={modalRef}
         style={styles.modal}
         role="dialog"
         aria-modal="true"
-        aria-label="Confirm recurring pledge"
+        aria-labelledby="confirm-lock-title"
         onClick={(e) => e.stopPropagation()}
       >
-        <h2 style={{ margin: '0 0 0.5rem', fontSize: '1.1rem' }}>Lock {totalCommitment} {asset} now?</h2>
-        <p style={{ margin: '0 0 1rem', color: 'var(--color-text-secondary)', fontSize: '0.88rem', lineHeight: 1.5 }}>
+        <h2 id="confirm-lock-title" style={{ margin: '0 0 0.5rem', fontSize: '1.1rem' }}>
+          Lock {totalCommitment} {asset} now?
+        </h2>
+        <p
+          style={{
+            margin: '0 0 1rem',
+            color: 'var(--color-text-secondary)',
+            fontSize: '0.88rem',
+            lineHeight: 1.5,
+          }}
+        >
           Stellar has no recurring payments, so the whole commitment leaves your wallet immediately
           and is held in {totalPeriods} claimable balances on the ledger — one per period. CrowdPay
           releases each one to the campaign on its scheduled date.
         </p>
-        <ul style={{ margin: '0 0 1rem', paddingLeft: '1.1rem', color: 'var(--color-text-secondary)', fontSize: '0.85rem', lineHeight: 1.6 }}>
+        <ul
+          style={{
+            margin: '0 0 1rem',
+            paddingLeft: '1.1rem',
+            color: 'var(--color-text-secondary)',
+            fontSize: '0.85rem',
+            lineHeight: 1.6,
+          }}
+        >
           <li>
             {amountPerPeriod} {asset} {periodLabel}, {totalPeriods} times
           </li>
           <li>First payment on {firstPaymentDate(periodMonths)}</li>
-          <li>Cancelling stops any payment more than 7 days away; you reclaim those funds yourself 30 days after their scheduled date</li>
+          <li>
+            Cancelling stops any payment more than 7 days away; you reclaim those funds yourself 30
+            days after their scheduled date
+          </li>
         </ul>
 
-        {error && <p className="alert alert--error" style={{ marginBottom: '0.75rem' }}>{error}</p>}
+        {error && (
+          <p className="alert alert--error" style={{ marginBottom: '0.75rem' }}>
+            {error}
+          </p>
+        )}
 
         <div style={{ display: 'flex', gap: '0.5rem', justifyContent: 'flex-end' }}>
           <button
             type="button"
             className="btn-secondary"
             onClick={onClose}
+            data-modal-close="true"
             style={{ fontSize: '0.85rem', padding: '0.4rem 1rem' }}
           >
             Cancel
@@ -88,8 +132,12 @@ export default function RecurringPledgeForm({ campaignId, asset, walletType, onS
   const [created, setCreated] = useState(null);
   const [signing, setSigning] = useState(false);
 
-  const amount = parseFloat(amountPerPeriod);
-  const amountValid = Number.isFinite(amount) && amount > 0;
+  const amountCheck = validateMonetaryInput(amountPerPeriod, {
+    fieldName: 'Amount per period',
+    allowZero: false,
+  });
+  const amountValid = amountCheck.isValid;
+  const amount = amountValid ? amountCheck.numericValue : 0;
   const totalCommitment = amountValid ? Number((amount * totalPeriods).toFixed(7)) : 0;
 
   const isFreighter = walletType === 'freighter';
@@ -121,36 +169,54 @@ export default function RecurringPledgeForm({ campaignId, asset, walletType, onS
   }
 
   async function confirmPledgeFreighter() {
-    const prepared = await api.prepareSubscription(campaignId, {
-      amountPerPeriod: amount,
-      asset,
-      periodMonths,
-      totalPeriods,
-    });
+    try {
+      const prepared = await api.prepareSubscription(campaignId, {
+        amountPerPeriod: amount,
+        asset,
+        periodMonths,
+        totalPeriods,
+      });
 
-    const network = await getNetwork();
-    if (network?.error) throw new Error('Could not read Freighter network');
+      const network = await getNetwork();
+      if (network?.error) throw new Error('Could not read Freighter network');
 
-    const signed = await signTransaction(prepared.unsignedXdr, {
-      networkPassphrase: network?.networkPassphrase,
-      address: prepared.walletPublicKey,
-    });
-    if (signed?.error) throw new Error(signed.error?.message || 'Freighter signing failed');
-    if (!signed?.signedTxXdr) throw new Error('Freighter did not return a signed transaction');
+      // Check if the transaction XDR is expired
+      if (prepared.unsignedXdr.timeBounds?.maxTime) {
+        const maxTime = Number(prepared.unsignedXdr.timeBounds.maxTime);
+        if (Math.floor(Date.now() / 1000) > maxTime) {
+          throw new Error('This transaction has expired. Please request a new quote.');
+        }
+      }
 
-    const subscription = await api.submitSubscription(campaignId, {
-      unsignedXdr: prepared.unsignedXdr,
-      signedXdr: signed.signedTxXdr,
-      amountPerPeriod: amount,
-      asset,
-      periodMonths,
-      totalPeriods,
-    });
-    setCreated(subscription);
-    setShowConfirm(false);
-    setOpen(false);
-    setAmountPerPeriod('');
-    onSubscribed?.(subscription);
+      const signed = await signTransaction(prepared.unsignedXdr, {
+        networkPassphrase: network?.networkPassphrase,
+        address: prepared.walletPublicKey,
+      });
+      if (signed?.error) throw new Error(signed.error?.message || 'Freighter signing failed');
+      if (!signed?.signedTxXdr) throw new Error('Freighter did not return a signed transaction');
+
+      const subscription = await api.submitSubscription(campaignId, {
+        unsignedXdr: prepared.unsignedXdr,
+        signedXdr: signed.signedTxXdr,
+        amountPerPeriod: amount,
+        asset,
+        periodMonths,
+        totalPeriods,
+      });
+      setCreated(subscription);
+      setShowConfirm(false);
+      setOpen(false);
+      setAmountPerPeriod('');
+      onSubscribed?.(subscription);
+    } catch (err) {
+      if (err?.message && err.message.includes('expired')) {
+        setError('This transaction has expired. Please request a new quote.');
+      } else if (err?.message && err.message.includes('network')) {
+        setError('Network mismatch detected. Please switch your wallet to the correct network.');
+      } else {
+        setError(err.message || 'Freighter signing failed');
+      }
+    }
   }
 
   return (
@@ -242,7 +308,13 @@ export default function RecurringPledgeForm({ campaignId, asset, walletType, onS
             <strong style={{ fontSize: '1.35rem' }}>
               {totalCommitment} {asset}
             </strong>
-            <div style={{ fontSize: '0.8rem', color: 'var(--color-text-secondary)', marginTop: '0.2rem' }}>
+            <div
+              style={{
+                fontSize: '0.8rem',
+                color: 'var(--color-text-secondary)',
+                marginTop: '0.2rem',
+              }}
+            >
               First payment {firstPaymentDate(periodMonths)} · locked on Stellar up front
             </div>
           </div>

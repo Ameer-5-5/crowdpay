@@ -10,6 +10,8 @@ function buildService({ settings = null, prefs = [] } = {}) {
     delivered: [],
     pushed: [],
     flushed: [],
+    claimedRows: new Map(),
+    deliveryResult: null,
   };
 
   const db = {
@@ -32,16 +34,35 @@ function buildService({ settings = null, prefs = [] } = {}) {
         return { rows: prefs };
       }
       if (text.includes('INSERT INTO notification_queue')) {
-        state.queued.push({ userId: params[0], channel: params[1], type: params[2], title: params[3] });
+        state.queued.push({
+          userId: params[0],
+          channel: params[1],
+          type: params[2],
+          title: params[3],
+        });
         return { rows: [] };
       }
       if (text.includes('SELECT q.id') && text.includes('FROM notification_queue q')) {
-        const rows = state.pendingRows || [];
-        state.pendingRows = [];
+        const [channel] = params;
+        const pending = state.pendingRows || [];
+        const rows = pending.filter(row => row.channel === channel);
+        state.pendingRows = pending.filter(row => row.channel !== channel);
+        state.claimedRows.set(channel, [...(state.claimedRows.get(channel) || []), ...rows]);
         return { rows };
       }
+      if (text.includes('UPDATE notification_queue SET flushed_at = NULL')) {
+        const [channel, ids] = params;
+        const retryIds = new Set(ids);
+        const claimed = state.claimedRows.get(channel) || [];
+        state.pendingRows.push(...claimed.filter(row => retryIds.has(row.id)));
+        state.claimedRows.set(
+          channel,
+          claimed.filter(row => !retryIds.has(row.id))
+        );
+        return { rows: [] };
+      }
       if (text.includes('UPDATE notification_queue SET flushed_at')) {
-        state.flushed.push(params[0]);
+        state.flushed.push(params[1]);
         return { rows: [] };
       }
       return { rows: [] };
@@ -60,7 +81,7 @@ function buildService({ settings = null, prefs = [] } = {}) {
     messageText: channels.messageText,
     deliver: async (channel, s, message) => {
       state.delivered.push({ channel, message });
-      return true;
+      return state.deliveryResult ? state.deliveryResult(channel, s, message) : true;
     },
   };
 
@@ -105,7 +126,11 @@ test('createNotification delivers to configured channels outside quiet hours', a
       quiet_hours_end: null,
     },
   });
-  await service.createNotification('user-1', { type: 'campaign_update', title: 'Update' }, { nowHour: 12 });
+  await service.createNotification(
+    'user-1',
+    { type: 'campaign_update', title: 'Update' },
+    { nowHour: 12 }
+  );
   assert.equal(state.delivered.length, 1);
   assert.equal(state.delivered[0].channel, 'slack');
   assert.equal(state.queued.length, 0);
@@ -124,7 +149,11 @@ test('createNotification delivers push notifications to registered FCM devices',
       quiet_hours_end: null,
     },
   });
-  await service.createNotification('user-1', { type: 'campaign_update', title: 'Update', link: '/campaigns/1' });
+  await service.createNotification('user-1', {
+    type: 'campaign_update',
+    title: 'Update',
+    link: '/campaigns/1',
+  });
   assert.equal(state.pushed.length, 1);
   assert.equal(state.pushed[0].userId, 'user-1');
   assert.equal(state.pushed[0].message.link, '/campaigns/1');
@@ -143,7 +172,11 @@ test('createNotification respects a per-event channel disable override', async (
     },
     prefs: [{ channel: 'slack', enabled: false }],
   });
-  await service.createNotification('user-1', { type: 'campaign_update', title: 'Update' }, { nowHour: 12 });
+  await service.createNotification(
+    'user-1',
+    { type: 'campaign_update', title: 'Update' },
+    { nowHour: 12 }
+  );
   assert.equal(state.delivered.length, 0);
 });
 
@@ -159,7 +192,11 @@ test('createNotification queues non-critical events during quiet hours', async (
       quiet_hours_end: 7,
     },
   });
-  await service.createNotification('user-1', { type: 'campaign_update', title: 'Update' }, { nowHour: 23 });
+  await service.createNotification(
+    'user-1',
+    { type: 'campaign_update', title: 'Update' },
+    { nowHour: 23 }
+  );
   assert.equal(state.delivered.length, 0);
   assert.equal(state.queued.length, 1);
   assert.equal(state.queued[0].channel, 'slack');
@@ -177,7 +214,11 @@ test('createNotification delivers critical events immediately even during quiet 
       quiet_hours_end: 7,
     },
   });
-  await service.createNotification('user-1', { type: 'withdrawal_approved', title: 'Approved' }, { nowHour: 23 });
+  await service.createNotification(
+    'user-1',
+    { type: 'withdrawal_approved', title: 'Approved' },
+    { nowHour: 23 }
+  );
   assert.equal(state.delivered.length, 1);
   assert.equal(state.queued.length, 0);
 });
@@ -201,16 +242,28 @@ test('flushQuietHours delivers a digest and marks queued rows flushed', async ()
   const { service, state } = buildService();
   state.pendingRows = [
     {
-      id: 'q1', user_id: 'user-1', channel: 'slack', type: 'campaign_update',
-      title: 'First', body: null, link: null,
+      id: 'q1',
+      user_id: 'user-1',
+      channel: 'slack',
+      type: 'campaign_update',
+      title: 'First',
+      body: null,
+      link: null,
       slack_webhook_url: 'https://slack.test/hook',
-      quiet_hours_start: 22, quiet_hours_end: 7,
+      quiet_hours_start: 22,
+      quiet_hours_end: 7,
     },
     {
-      id: 'q2', user_id: 'user-1', channel: 'slack', type: 'campaign_update',
-      title: 'Second', body: null, link: null,
+      id: 'q2',
+      user_id: 'user-1',
+      channel: 'slack',
+      type: 'campaign_update',
+      title: 'Second',
+      body: null,
+      link: null,
       slack_webhook_url: 'https://slack.test/hook',
-      quiet_hours_start: 22, quiet_hours_end: 7,
+      quiet_hours_start: 22,
+      quiet_hours_end: 7,
     },
   ];
   const flushed = await service.flushQuietHours({ nowHour: 9 });
@@ -224,22 +277,35 @@ test('flushQuietHours skips users still inside their quiet window', async () => 
   const { service, state } = buildService();
   state.pendingRows = [
     {
-      id: 'q1', user_id: 'user-1', channel: 'slack', type: 'campaign_update',
-      title: 'First', body: null, link: null,
+      id: 'q1',
+      user_id: 'user-1',
+      channel: 'slack',
+      type: 'campaign_update',
+      title: 'First',
+      body: null,
+      link: null,
       slack_webhook_url: 'https://slack.test/hook',
-      quiet_hours_start: 22, quiet_hours_end: 7,
+      quiet_hours_start: 22,
+      quiet_hours_end: 7,
     },
   ];
   const flushed = await service.flushQuietHours({ nowHour: 23 });
   assert.equal(flushed, 0);
   assert.equal(state.delivered.length, 0);
+  assert.deepEqual(
+    state.pendingRows.map(row => row.id),
+    ['q1']
+  );
 });
 
 test('flushQuietHours handles concurrent flushes without double-sending or losing rows', async () => {
   const { service, state } = buildService();
   state.pendingRows = [
     {
-      id: 'q1', user_id: 'user-1', channel: 'slack', type: 'campaign_update',
+      id: 'q1',
+      user_id: 'user-1',
+      channel: 'slack',
+      type: 'campaign_update',
       title: 'Concurrent Row',
       body: null,
       link: null,
@@ -262,20 +328,78 @@ test('flushQuietHours handles concurrent flushes without double-sending or losin
   assert.deepEqual(state.flushed[0], ['q1']);
 });
 
+test('flushQuietHours retries only failed channels', async () => {
+  const { service, state } = buildService();
+  const slackRow = {
+    id: 'q-slack',
+    user_id: 'user-1',
+    channel: 'slack',
+    type: 'campaign_update',
+    title: 'Slack update',
+    body: null,
+    link: null,
+    slack_webhook_url: 'https://slack.test/hook',
+    quiet_hours_start: null,
+    quiet_hours_end: null,
+  };
+  const discordRow = {
+    ...slackRow,
+    id: 'q-discord',
+    channel: 'discord',
+    title: 'Discord update',
+    slack_webhook_url: null,
+    discord_webhook_url: 'https://discord.test/hook',
+  };
+  state.pendingRows = [slackRow, discordRow];
+  let discordAvailable = false;
+  state.deliveryResult = channel => channel !== 'discord' || discordAvailable;
+
+  const firstAttempt = await service.flushQuietHours({ nowHour: 9 });
+  assert.equal(firstAttempt, 1);
+  assert.deepEqual(
+    state.delivered.map(delivery => delivery.channel),
+    ['slack', 'discord']
+  );
+  assert.deepEqual(
+    state.pendingRows.map(row => row.id),
+    ['q-discord']
+  );
+
+  discordAvailable = true;
+  const retryAttempt = await service.flushQuietHours({ nowHour: 9 });
+  assert.equal(retryAttempt, 1);
+  assert.deepEqual(
+    state.delivered.map(delivery => delivery.channel),
+    ['slack', 'discord', 'discord']
+  );
+});
+
 test('flushQuietHours joins digest item bodies with real newlines and no literal backslash-n', async () => {
   const { service, state } = buildService();
   state.pendingRows = [
     {
-      id: 'q1', user_id: 'user-1', channel: 'slack', type: 'campaign_update',
-      title: 'First Update', body: 'First update body line', link: null,
+      id: 'q1',
+      user_id: 'user-1',
+      channel: 'slack',
+      type: 'campaign_update',
+      title: 'First Update',
+      body: 'First update body line',
+      link: null,
       slack_webhook_url: 'https://slack.test/hook',
-      quiet_hours_start: 22, quiet_hours_end: 7,
+      quiet_hours_start: 22,
+      quiet_hours_end: 7,
     },
     {
-      id: 'q2', user_id: 'user-1', channel: 'slack', type: 'campaign_update',
-      title: 'Second Update', body: 'Second update body line', link: null,
+      id: 'q2',
+      user_id: 'user-1',
+      channel: 'slack',
+      type: 'campaign_update',
+      title: 'Second Update',
+      body: 'Second update body line',
+      link: null,
       slack_webhook_url: 'https://slack.test/hook',
-      quiet_hours_start: 22, quiet_hours_end: 7,
+      quiet_hours_start: 22,
+      quiet_hours_end: 7,
     },
   ];
 
@@ -287,4 +411,3 @@ test('flushQuietHours joins digest item bodies with real newlines and no literal
   assert.ok(digestBody.includes('\n'), 'Digest body should contain newline characters');
   assert.ok(!digestBody.includes('\\n'), 'Digest body must not contain literal backslash-n');
 });
-

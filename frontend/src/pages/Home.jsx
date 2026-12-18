@@ -5,6 +5,11 @@ import { api } from '../services/api';
 import CampaignCard from '../components/CampaignCard';
 import CampaignCardSkeleton from '../components/skeletons/CampaignCardSkeleton';
 import { useAuth } from '../context/AuthContext';
+import {
+  CategoryFollowToggle,
+  FOLLOWABLE_CATEGORIES,
+  useCategoryFollows,
+} from '../components/CategoryFollows';
 import OnboardingCallout from '../components/OnboardingCallout';
 import {
   isContributorOnboardingVisible,
@@ -28,6 +33,28 @@ const QUICK_SORT_OPTIONS = [
 ];
 const SEARCH_DEBOUNCE_MS = 450;
 
+function mergeUniqueCampaigns(existing, incoming) {
+  const seen = new Set();
+  const merged = [];
+  for (const item of existing) {
+    const key = item?.id;
+    if (key !== undefined && key !== null) {
+      if (seen.has(key)) continue;
+      seen.add(key);
+    }
+    merged.push(item);
+  }
+  for (const item of incoming) {
+    const key = item?.id;
+    if (key !== undefined && key !== null) {
+      if (seen.has(key)) continue;
+      seen.add(key);
+    }
+    merged.push(item);
+  }
+  return merged;
+}
+
 export default function Home() {
   const { t } = useTranslation();
   const [page, setPage] = useState(0);
@@ -37,6 +64,7 @@ export default function Home() {
   const [loadingMore, setLoadingMore] = useState(false);
   const [hasMore, setHasMore] = useState(true);
   const paginationRequestRef = useRef(false);
+  const filterRequestIdRef = useRef(0);
   const [listError, setListError] = useState('');
   const { user } = useAuth();
   const [showContributorTips, setShowContributorTips] = useState(isContributorOnboardingVisible);
@@ -50,6 +78,11 @@ export default function Home() {
   const [recentlyViewed, setRecentlyViewed] = useState([]);
   const [recommended, setRecommended] = useState([]);
   const [requestVersion, setRequestVersion] = useState(0);
+  const {
+    followed: followedCategories,
+    pending: followPending,
+    toggle: toggleCategoryFollow,
+  } = useCategoryFollows();
 
   const search = searchParams.get('search') || '';
   const status = searchParams.get('status') || '';
@@ -64,6 +97,25 @@ export default function Home() {
 
   const limit = Number(searchParams.get('limit') || 20);
   const offset = Number(searchParams.get('offset') || 0);
+  // Identity of the active list query. Updated during render so a "Load more"
+  // response started under older filters is recognised as stale immediately,
+  // before the filter effect has had a chance to bump filterRequestIdRef.
+  const queryKey = JSON.stringify([
+    search,
+    status,
+    asset,
+    category,
+    minProgress,
+    minFunding,
+    maxFunding,
+    deadlineWithin,
+    creatorVerified,
+    country,
+    sort,
+    requestVersion,
+  ]);
+  const queryKeyRef = useRef(queryKey);
+  queryKeyRef.current = queryKey;
 
   useEffect(() => {
     const urlSort = searchParams.get('sort') || 'newest';
@@ -76,7 +128,6 @@ export default function Home() {
     setSort(newSort);
     setFilters({ sort: newSort });
   };
-
 
   const hasActiveFilters =
     Boolean(search.trim()) ||
@@ -118,7 +169,9 @@ export default function Home() {
           .getRecommendedCampaigns({ limit: 6 })
           .then((data) => {
             const viewedIdSet = new Set(viewedIds);
-            setRecommended((Array.isArray(data) ? data : []).filter((c) => !viewedIdSet.has(c.id)).slice(0, 6));
+            setRecommended(
+              (Array.isArray(data) ? data : []).filter((c) => !viewedIdSet.has(c.id)).slice(0, 6)
+            );
           })
           .catch(() => {});
         return;
@@ -155,6 +208,10 @@ export default function Home() {
   }, [searchInput, search]);
 
   useEffect(() => {
+    const requestId = ++filterRequestIdRef.current;
+    let cancelled = false;
+    paginationRequestRef.current = false;
+    setLoadingMore(false);
     setListError('');
     setLoading(true);
     api
@@ -174,20 +231,49 @@ export default function Home() {
         offset,
       })
       .then((data) => {
-        const nextCampaigns = data.campaigns || [];
+        if (cancelled || requestId !== filterRequestIdRef.current) return;
+        const nextCampaigns = mergeUniqueCampaigns([], data.campaigns || []);
         const nextTotal = data.total || 0;
         setCampaigns(nextCampaigns);
         setTotal(nextTotal);
         setHasMore(nextCampaigns.length < nextTotal);
         setPage(1);
       })
-      .catch(() => setListError(t('home.loadError')))
-      .finally(() => setLoading(false));
-  }, [search, status, asset, category, minProgress, minFunding, maxFunding, deadlineWithin, creatorVerified, country, sort, requestVersion]);
+      .catch(() => {
+        if (cancelled || requestId !== filterRequestIdRef.current) return;
+        setListError(t('home.loadError'));
+      })
+      .finally(() => {
+        if (cancelled || requestId !== filterRequestIdRef.current) return;
+        setLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    search,
+    status,
+    asset,
+    category,
+    minProgress,
+    minFunding,
+    maxFunding,
+    deadlineWithin,
+    creatorVerified,
+    country,
+    sort,
+    requestVersion,
+  ]);
 
   async function loadMore() {
     if (loadingMore || !hasMore || paginationRequestRef.current) return;
 
+    const activeFilterRequestId = filterRequestIdRef.current;
+    const activeQueryKey = queryKey;
+    const isStale = () =>
+      activeFilterRequestId !== filterRequestIdRef.current ||
+      activeQueryKey !== queryKeyRef.current;
     paginationRequestRef.current = true;
     const scrollPosition = window.scrollY;
     setLoadingMore(true);
@@ -210,11 +296,12 @@ export default function Home() {
         offset: page * 20,
       });
 
-      setCampaigns((prev) => {
-        const updated = [...prev, ...next];
-        setHasMore(updated.length < nextTotal);
-        return updated;
-      });
+      if (isStale()) return;
+
+      const incoming = next || [];
+      const updated = mergeUniqueCampaigns(campaigns, incoming);
+      setCampaigns(updated);
+      setHasMore(incoming.length > 0 && updated.length < nextTotal);
       setTotal(nextTotal);
       setPage((p) => p + 1);
 
@@ -222,10 +309,13 @@ export default function Home() {
         window.scrollTo({ top: scrollPosition });
       });
     } catch (err) {
+      if (isStale()) return;
       setListError(err.message || t('home.loadingCampaigns'));
     } finally {
-      paginationRequestRef.current = false;
-      setLoadingMore(false);
+      if (!isStale()) {
+        paginationRequestRef.current = false;
+        setLoadingMore(false);
+      }
     }
   }
 
@@ -286,7 +376,16 @@ export default function Home() {
         {user ? (
           <div className="hero-actions">
             {(user.role === 'creator' || user.role === 'admin') && (
-              <Link to="/campaigns/new" className="btn-primary" style={{ fontSize: '1rem', padding: '0.75rem 1.5rem', width: '100%', textAlign: 'center' }}>
+              <Link
+                to="/campaigns/new"
+                className="btn-primary"
+                style={{
+                  fontSize: '1rem',
+                  padding: '0.75rem 1.5rem',
+                  width: '100%',
+                  textAlign: 'center',
+                }}
+              >
                 {t('home.startCampaign')}
               </Link>
             )}
@@ -294,10 +393,30 @@ export default function Home() {
           </div>
         ) : (
           <div className="hero-actions hero-actions--row-sm">
-            <Link to="/register" className="btn-primary" style={{ flex: '1 1 140px', minWidth: '140px', fontSize: '1rem', padding: '0.75rem 1.5rem', textAlign: 'center' }}>
+            <Link
+              to="/register"
+              className="btn-primary"
+              style={{
+                flex: '1 1 140px',
+                minWidth: '140px',
+                fontSize: '1rem',
+                padding: '0.75rem 1.5rem',
+                textAlign: 'center',
+              }}
+            >
               {t('home.createAccount')}
             </Link>
-            <Link to="/login" className="btn-secondary" style={{ flex: '1 1 140px', minWidth: '140px', fontSize: '1rem', padding: '0.75rem 1.5rem', textAlign: 'center' }}>
+            <Link
+              to="/login"
+              className="btn-secondary"
+              style={{
+                flex: '1 1 140px',
+                minWidth: '140px',
+                fontSize: '1rem',
+                padding: '0.75rem 1.5rem',
+                textAlign: 'center',
+              }}
+            >
               {t('login.title')}
             </Link>
           </div>
@@ -471,7 +590,14 @@ export default function Home() {
             </select>
           </label>
         )}
-        <label style={{ ...styles.filterItem, flexDirection: 'row', alignItems: 'center', gap: '0.4rem' }}>
+        <label
+          style={{
+            ...styles.filterItem,
+            flexDirection: 'row',
+            alignItems: 'center',
+            gap: '0.4rem',
+          }}
+        >
           <input
             type="checkbox"
             checked={creatorVerified === 'true'}
@@ -497,55 +623,100 @@ export default function Home() {
         </label>
       </div>
 
-      {(search || status || asset || category || minProgress || minFunding || maxFunding || deadlineWithin || creatorVerified || country) && (
+      {(search ||
+        status ||
+        asset ||
+        category ||
+        minProgress ||
+        minFunding ||
+        maxFunding ||
+        deadlineWithin ||
+        creatorVerified ||
+        country) && (
         <div style={styles.activeFilters}>
           {search && (
-            <button className="filter-chip" onClick={() => setFilters({ search: '' })}>
+            <button
+              type="button"
+              className="filter-chip"
+              onClick={() => setFilters({ search: '' })}
+            >
               Search: {search} ✕
             </button>
           )}
           {status && (
-            <button className="filter-chip" onClick={() => setFilters({ status: '' })}>
+            <button
+              type="button"
+              className="filter-chip"
+              onClick={() => setFilters({ status: '' })}
+            >
               Status: {status} ✕
             </button>
           )}
           {asset && (
-            <button className="filter-chip" onClick={() => setFilters({ asset: '' })}>
+            <button type="button" className="filter-chip" onClick={() => setFilters({ asset: '' })}>
               Asset: {asset} ✕
             </button>
           )}
           {category && (
-            <button className="filter-chip" onClick={() => setFilters({ category: '' })}>
+            <button
+              type="button"
+              className="filter-chip"
+              onClick={() => setFilters({ category: '' })}
+            >
               Category: {category} ✕
             </button>
           )}
           {minProgress && (
-            <button className="filter-chip" onClick={() => setFilters({ min_progress: '' })}>
+            <button
+              type="button"
+              className="filter-chip"
+              onClick={() => setFilters({ min_progress: '' })}
+            >
               Min Progress: {minProgress}% ✕
             </button>
           )}
           {minFunding && (
-            <button className="filter-chip" onClick={() => setFilters({ min_funding: '' })}>
+            <button
+              type="button"
+              className="filter-chip"
+              onClick={() => setFilters({ min_funding: '' })}
+            >
               Min Raised: {minFunding} ✕
             </button>
           )}
           {maxFunding && (
-            <button className="filter-chip" onClick={() => setFilters({ max_funding: '' })}>
+            <button
+              type="button"
+              className="filter-chip"
+              onClick={() => setFilters({ max_funding: '' })}
+            >
               Max Raised: {maxFunding} ✕
             </button>
           )}
           {deadlineWithin && (
-            <button className="filter-chip" onClick={() => setFilters({ deadline_within: '' })}>
+            <button
+              type="button"
+              className="filter-chip"
+              onClick={() => setFilters({ deadline_within: '' })}
+            >
               Ending within: {deadlineWithin}d ✕
             </button>
           )}
           {creatorVerified === 'true' && (
-            <button className="filter-chip" onClick={() => setFilters({ creator_verified: '' })}>
+            <button
+              type="button"
+              className="filter-chip"
+              onClick={() => setFilters({ creator_verified: '' })}
+            >
               Verified creators ✕
             </button>
           )}
           {country && (
-            <button className="filter-chip" onClick={() => setFilters({ country: '' })}>
+            <button
+              type="button"
+              className="filter-chip"
+              onClick={() => setFilters({ country: '' })}
+            >
               Location: {country} ✕
             </button>
           )}
@@ -553,6 +724,13 @@ export default function Home() {
       )}
 
       <h2 style={styles.sectionTitle}>{t('home.activeCampaigns')}</h2>
+      {user && (
+        <p
+          style={{ color: 'var(--color-text-hint)', fontSize: '0.85rem', marginBottom: '0.75rem' }}
+        >
+          Follow a category to receive new campaigns in your weekly digest.
+        </p>
+      )}
       <div style={styles.sortBar}>
         <button
           type="button"
@@ -562,14 +740,26 @@ export default function Home() {
           {t('home.allCategories')}
         </button>
         {categoryCounts.map((cat) => (
-          <button
+          <span
             key={cat.category}
-            type="button"
-            className={category === cat.category ? 'pill-active' : 'pill'}
-            onClick={() => setFilters({ category: cat.category })}
+            style={{ display: 'inline-flex', gap: '0.3rem', alignItems: 'center' }}
           >
-            {t(`home.categories.${cat.category}`, { defaultValue: cat.category })} ({cat.count})
-          </button>
+            <button
+              type="button"
+              className={category === cat.category ? 'pill-active' : 'pill'}
+              onClick={() => setFilters({ category: cat.category })}
+            >
+              {t(`home.categories.${cat.category}`, { defaultValue: cat.category })} ({cat.count})
+            </button>
+            {user && FOLLOWABLE_CATEGORIES.includes(cat.category) && (
+              <CategoryFollowToggle
+                category={cat.category}
+                following={followedCategories.has(cat.category)}
+                disabled={followPending.has(cat.category)}
+                onToggle={toggleCategoryFollow}
+              />
+            )}
+          </span>
         ))}
       </div>
 
@@ -594,12 +784,18 @@ export default function Home() {
         </div>
       ) : listError ? (
         <div className="load-state load-state--error" role="alert">
-          <span className="load-state__icon" aria-hidden="true">!</span>
+          <span className="load-state__icon" aria-hidden="true">
+            !
+          </span>
           <div>
             <strong>{t('home.loadErrorTitle')}</strong>
             <p>{listError}</p>
           </div>
-          <button type="button" className="btn-secondary" onClick={() => setRequestVersion((value) => value + 1)}>
+          <button
+            type="button"
+            className="btn-secondary"
+            onClick={() => setRequestVersion((value) => value + 1)}
+          >
             {t('home.tryAgain')}
           </button>
         </div>
@@ -649,7 +845,11 @@ export default function Home() {
             ))}
           </div>
           {loadingMore && (
-            <div aria-busy="true" aria-live="polite" style={{ ...styles.grid, marginTop: '1.25rem' }}>
+            <div
+              aria-busy="true"
+              aria-live="polite"
+              style={{ ...styles.grid, marginTop: '1.25rem' }}
+            >
               {Array.from({ length: 4 }, (_, i) => (
                 <CampaignCardSkeleton key={`pagination-skeleton-${i}`} />
               ))}

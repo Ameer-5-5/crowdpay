@@ -11,7 +11,7 @@
 // Wire up a route for this in App.jsx, e.g.:
 //   <Route path="/discover" element={<Discover />} />
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { api } from '../services/api';
 import { useAuth } from '../context/AuthContext';
@@ -127,7 +127,11 @@ function PersonalisedFeed() {
 
   if (loading) return <div style={styles.empty}>Finding campaigns for you…</div>;
   if (!campaigns.length) {
-    return <div style={styles.empty}>Fund a few campaigns and we&apos;ll start tailoring this feed to you.</div>;
+    return (
+      <div style={styles.empty}>
+        Fund a few campaigns and we&apos;ll start tailoring this feed to you.
+      </div>
+    );
   }
 
   return (
@@ -176,27 +180,78 @@ function DiscoveryGrid() {
 
 function EmbedSnippet() {
   const [copied, setCopied] = useState(false);
+  const [copyFeedback, setCopyFeedback] = useState('');
+  const [copyFailed, setCopyFailed] = useState(false);
+  const snippetRef = useRef(null);
+  const copyTimerRef = useRef(null);
   const snippet = `<script src="https://cdn.crowdpay.com/discover.js"
   data-token="YOUR_EMBED_TOKEN"
   data-topic="education"
   data-asset="USDC"
   data-limit="3"></script>`;
 
-  function copy() {
-    navigator.clipboard?.writeText(snippet).then(() => {
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) {
+        clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
+
+  function selectSnippet() {
+    try {
+      if (!snippetRef.current || typeof window === 'undefined' || !window.getSelection) return;
+      const range = document.createRange();
+      range.selectNodeContents(snippetRef.current);
+      const selection = window.getSelection();
+      selection?.removeAllRanges();
+      selection?.addRange(range);
+    } catch {
+      // Snippet remains selectable manually even if programmatic selection is unavailable.
+    }
+  }
+
+  async function copy() {
+    if (copyTimerRef.current) {
+      clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = null;
+    }
+
+    if (typeof navigator === 'undefined' || !navigator.clipboard?.writeText) {
+      setCopied(false);
+      setCopyFailed(true);
+      setCopyFeedback('Clipboard unavailable. Select and copy the snippet manually.');
+      selectSnippet();
+      return;
+    }
+
+    try {
+      await navigator.clipboard.writeText(snippet);
       setCopied(true);
-      setTimeout(() => setCopied(false), 2000);
-    });
+      setCopyFailed(false);
+      setCopyFeedback('Snippet copied to clipboard.');
+      copyTimerRef.current = setTimeout(() => {
+        setCopied(false);
+        setCopyFeedback('');
+      }, 2000);
+    } catch {
+      setCopied(false);
+      setCopyFailed(true);
+      setCopyFeedback('Could not copy automatically. Select and copy the snippet manually.');
+      selectSnippet();
+    }
   }
 
   return (
     <div style={styles.embedBox}>
       <strong>Embed CrowdPay campaigns on your site</strong>
       <p style={{ fontSize: '0.85rem', color: '#6b7280', margin: '0.5rem 0 0' }}>
-        Generate an embed token from your{' '}
-        <Link to="/developer">developer settings</Link>, then drop this snippet into any page:
+        Generate an embed token from your <Link to="/developer">developer settings</Link>, then drop
+        this snippet into any page:
       </p>
-      <code style={styles.code}>{snippet}</code>
+      <code ref={snippetRef} style={{ ...styles.code, userSelect: 'all' }} tabIndex={0}>
+        {snippet}
+      </code>
       <button
         type="button"
         onClick={copy}
@@ -204,6 +259,17 @@ function EmbedSnippet() {
       >
         {copied ? 'Copied!' : 'Copy snippet'}
       </button>
+      <p
+        role={copyFailed ? 'alert' : 'status'}
+        aria-live={copyFailed ? 'assertive' : 'polite'}
+        style={{
+          margin: copyFeedback ? '0.5rem 0 0' : 0,
+          fontSize: '0.8rem',
+          color: copyFailed ? '#b91c1c' : '#047857',
+        }}
+      >
+        {copyFeedback}
+      </p>
     </div>
   );
 }
@@ -216,20 +282,28 @@ export default function Discover() {
     <div style={styles.page}>
       <TrendingSection />
 
-      <div style={styles.tabs}>
-        <button type="button" style={styles.tab(tab === 'all')} onClick={() => setTab('all')}>
+      <div style={styles.tabs} role="group" aria-label="Campaign feed">
+        <button
+          type="button"
+          style={styles.tab(tab === 'all')}
+          aria-pressed={tab === 'all'}
+          onClick={() => setTab('all')}
+        >
           All campaigns
         </button>
         {user && (
-          <button type="button" style={styles.tab(tab === 'forYou')} onClick={() => setTab('forYou')}>
+          <button
+            type="button"
+            style={styles.tab(tab === 'forYou')}
+            aria-pressed={tab === 'forYou'}
+            onClick={() => setTab('forYou')}
+          >
             For You
           </button>
         )}
       </div>
 
-      <section>
-        {tab === 'forYou' ? <PersonalisedFeed /> : <DiscoveryGrid />}
-      </section>
+      <section>{tab === 'forYou' ? <PersonalisedFeed /> : <DiscoveryGrid />}</section>
 
       <EmbedSnippet />
     </div>
